@@ -9,10 +9,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 )
+
+// RateLimitError indicates an upstream HTTP 429 response with optional Retry-After guidance.
+type RateLimitError struct {
+	BackendID  string
+	Model      string
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("rate limited (429) on backend=%s model=%s retry_after=%s: %s",
+		e.BackendID, e.Model, e.RetryAfter, e.Message)
+}
 
 // InvokeRequest encapsulates an LLM inference call routed through the Duragent kernel.
 type InvokeRequest struct {
@@ -30,6 +44,10 @@ type InvokeResponse struct {
 	CostUSD          float64
 	LatencyMS        int32
 	Provider         string
+	BackendID        string
+	EffectiveModel   string
+	CacheHit         bool
+	FallbackUsed     bool
 }
 
 // Provider is the pluggable backend interface for LLM execution.
@@ -217,6 +235,20 @@ func (p *OpenAICompatibleProvider) Invoke(ctx context.Context, req InvokeRequest
 	respBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read openai response: %w", err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter := 200 * time.Millisecond
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+				retryAfter = time.Duration(secs) * time.Second
+			}
+		}
+		return nil, &RateLimitError{
+			BackendID:  p.BaseURL,
+			Model:      req.Model,
+			RetryAfter: retryAfter,
+			Message:    strings.TrimSpace(string(respBytes)),
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("openai endpoint returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))

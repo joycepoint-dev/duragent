@@ -6,6 +6,7 @@ require (
 	connectrpc.com/connect v1.18.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.2
+	github.com/tetratelabs/wazero v1.9.0
 	golang.org/x/net v0.34.0
 	google.golang.org/protobuf v1.36.6
 )

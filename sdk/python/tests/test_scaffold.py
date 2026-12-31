@@ -13,7 +13,7 @@ from duragent import (
 
 
 def test_sdk_imports_and_version() -> None:
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.5.0"
     assert issubclass(NonDeterminismError, DuragentError)
     assert issubclass(BudgetExceededError, DuragentError)
     sig = SuspendSignal("waiting", waiting_signal="human_approval", timeout_ms=5000)

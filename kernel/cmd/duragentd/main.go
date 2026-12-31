@@ -22,7 +22,7 @@ import (
 	"golang.org/x/net/http2/h2c"
 )
 
-const kernelVersion = "0.4.0-fork-multiagent"
+const kernelVersion = "0.5.0-sandbox-llmrouter"
 
 func main() {
 	var (

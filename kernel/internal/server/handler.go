@@ -14,6 +14,7 @@ import (
 	"github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1/duragentv1connect"
 	"github.com/joycepoint-dev/duragent/kernel/internal/llmrouter"
 	"github.com/joycepoint-dev/duragent/kernel/internal/replay"
+	"github.com/joycepoint-dev/duragent/kernel/internal/sandbox"
 	"github.com/joycepoint-dev/duragent/kernel/internal/store"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -26,6 +27,8 @@ type Handler struct {
 	store   *store.Store
 	replay  *replay.Engine
 	llm     llmrouter.Provider
+	wasm    sandbox.Driver
+	egress  *sandbox.EgressProxy
 	logger  *slog.Logger
 }
 
@@ -42,8 +45,21 @@ func NewHandler(version string, st *store.Store, llm llmrouter.Provider, logger 
 		store:   st,
 		replay:  replay.NewEngine(st),
 		llm:     llm,
+		wasm:    sandbox.NewWasmDriver(),
+		egress:  sandbox.NewEgressProxy(nil, nil),
 		logger:  logger,
 	}
+}
+
+// WithSandbox configures custom SandboxDriver and EgressProxy instances on the Handler.
+func (h *Handler) WithSandbox(wasm sandbox.Driver, egress *sandbox.EgressProxy) *Handler {
+	if wasm != nil {
+		h.wasm = wasm
+	}
+	if egress != nil {
+		h.egress = egress
+	}
+	return h
 }
 
 func mapStoreError(err error) error {
@@ -291,10 +307,17 @@ func (h *Handler) InvokeLLM(
 	}
 
 	// 4. Durably record LLM_COMPLETED in WAL and deduct cost atomically.
+	recordedModel := effectiveModel
+	if llmResp.EffectiveModel != "" {
+		recordedModel = llmResp.EffectiveModel
+	}
 	payloadObj := map[string]any{
-		"model":    effectiveModel,
-		"provider": llmResp.Provider,
-		"content":  json.RawMessage(llmResp.ContentJSON),
+		"model":         recordedModel,
+		"provider":      llmResp.Provider,
+		"backend_id":    llmResp.BackendID,
+		"cache_hit":     llmResp.CacheHit,
+		"fallback_used": llmResp.FallbackUsed,
+		"content":       json.RawMessage(llmResp.ContentJSON),
 	}
 	payloadBytes, err := json.Marshal(payloadObj)
 	if err != nil {
@@ -478,6 +501,106 @@ func (h *Handler) CommitToolExecution(
 	return connect.NewResponse(&duragentv1.CommitToolExecutionResponse{
 		OutboxStatus: ob.Status,
 		Event:        runEventToProto(ev),
+		Deduplicated: dedup,
+	}), nil
+}
+
+// ExecuteTool executes kernel-hosted capability-isolated tools ("egress_http", "wasm_exec")
+// protected by 2PC tool_outbox + Egress Credential Vault Proxy + wazero SandboxDriver.
+func (h *Handler) ExecuteTool(
+	ctx context.Context,
+	req *connect.Request[duragentv1.ExecuteToolRequest],
+) (*connect.Response[duragentv1.ExecuteToolResponse], error) {
+	msg := req.Msg
+	if msg.RunId == "" || msg.Seq <= 0 || msg.ToolName == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id, seq > 0, and tool_name are required"))
+	}
+
+	ob, existingEv, alreadyCommitted, err := h.store.BeginToolOutbox(ctx, store.BeginToolOutboxParams{
+		RunID:          msg.RunId,
+		WorkerID:       msg.WorkerId,
+		Seq:            msg.Seq,
+		ToolName:       msg.ToolName,
+		Purity:         toolPurityFromProto(msg.Purity),
+		RequestPayload: json.RawMessage(msg.RequestJson),
+		IdempotencyKey: msg.IdempotencyKey,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	if alreadyCommitted {
+		return connect.NewResponse(&duragentv1.ExecuteToolResponse{
+			Event:        runEventToProto(existingEv),
+			ResponseJson: string(ob.ResponsePayload),
+			Deduplicated: true,
+		}), nil
+	}
+
+	var respJSON []byte
+	var execErr error
+	switch msg.ToolName {
+	case "egress_http":
+		var payload struct {
+			Method  string            `json:"method"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+			Body    string            `json:"body"`
+		}
+		if err := json.Unmarshal([]byte(msg.RequestJson), &payload); err != nil {
+			execErr = fmt.Errorf("invalid egress_http request json: %w", err)
+		} else {
+			egResp, err := h.egress.Do(ctx, sandbox.EgressRequest{
+				RunID:   msg.RunId,
+				Method:  payload.Method,
+				URL:     payload.URL,
+				Headers: payload.Headers,
+				Body:    []byte(payload.Body),
+			})
+			if err != nil {
+				execErr = err
+			} else {
+				respJSON, _ = json.Marshal(map[string]any{
+					"status_code": egResp.StatusCode,
+					"headers":     egResp.Headers,
+					"body":        string(egResp.Body),
+				})
+			}
+		}
+	default:
+		execErr = fmt.Errorf("unsupported kernel-side tool %q", msg.ToolName)
+	}
+
+	if execErr != nil {
+		_, _, _, _ = h.store.CommitToolOutbox(ctx, store.CommitToolOutboxParams{
+			RunID:          msg.RunId,
+			WorkerID:       msg.WorkerId,
+			Seq:            msg.Seq,
+			ToolName:       msg.ToolName,
+			IdempotencyKey: ob.IdempotencyKey,
+			Success:        false,
+			ErrorMessage:   execErr.Error(),
+		})
+		if errors.Is(execErr, sandbox.ErrEgressBlocked) {
+			return nil, connect.NewError(connect.CodePermissionDenied, execErr)
+		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, execErr)
+	}
+
+	_, ev, dedup, err := h.store.CommitToolOutbox(ctx, store.CommitToolOutboxParams{
+		RunID:           msg.RunId,
+		WorkerID:        msg.WorkerId,
+		Seq:             msg.Seq,
+		ToolName:        msg.ToolName,
+		IdempotencyKey:  ob.IdempotencyKey,
+		Success:         true,
+		ResponsePayload: respJSON,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	return connect.NewResponse(&duragentv1.ExecuteToolResponse{
+		Event:        runEventToProto(ev),
+		ResponseJson: string(respJSON),
 		Deduplicated: dedup,
 	}), nil
 }

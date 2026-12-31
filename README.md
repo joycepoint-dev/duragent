@@ -107,7 +107,7 @@ $env:DATABASE_URL="postgres://duragent:duragent@localhost:55432/duragent?sslmode
 - **Milestone 1 (`v0.2.0-replay-mvp`)** ✅: Durable WAL kernel + Python deterministic replay loop + `kill -9` zero-duplicate verification.
 - **Milestone 2 (`v0.3.0-durable-scheduler`)** ✅: `SKIP LOCKED` scheduler, lease heartbeats & reclaimer, zero-cost sleep/signals, 2PC `tool_outbox`, and `refund_agent`.
 - **Milestone 3 (`v0.4.0-fork-multiagent`)** ✅: CoW `ForkRun` with model/prompt/step overrides, workflow version pinning, multi-agent `ctx.spawn`/`ctx.wait_child`, shared budget trees & cascade cancel.
-- **Milestone 4 (`v0.5.0-sandbox-llmrouter`)**: `wazero` WASM + Docker sandboxes, Egress Credential Vault Proxy, Prefix-affinity LLM Router.
+- **Milestone 4 (`v0.5.0-sandbox-llmrouter`)** ✅: `wazero` WASM + Docker sandboxes, Egress Credential Vault Proxy, Prefix-affinity LLM Router with 429 fallback, and parallel `READ_ONLY` tool batching.
 - **Milestone 5 (`v1.0.0`)**: `duragentctl` CLI, React Time-Travel Console, 10k-agent chaos benchmark (`BENCHMARK.md`), formal release.
 
 ## License

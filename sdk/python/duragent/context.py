@@ -286,6 +286,74 @@ class AgentContext:
         finally:
             self.current_idempotency_key = None
 
+    async def tools_parallel(
+        self,
+        calls: list[tuple[str, dict[str, Any]] | dict[str, Any]],
+    ) -> list[Any]:
+        """Execute a batch of READ_ONLY tools concurrently with deterministic WAL replay.
+
+        Sequence numbers are reserved in list order prior to concurrent execution so
+        replay order and WAL history remain 100% deterministic.
+        """
+        normalized: list[tuple[int, str, dict[str, Any]]] = []
+        for item in calls:
+            if isinstance(item, dict):
+                name = str(item["name"])
+                args = dict(item.get("args") or {})
+                purity = str(item.get("purity", "READ_ONLY")).upper()
+                if purity != "READ_ONLY":
+                    raise DuragentError(
+                        f"tools_parallel only permits READ_ONLY tools (got {name!r} with purity={purity})"
+                    )
+            else:
+                name, args = item[0], dict(item[1] or {})
+            seq = self._next_seq()
+            normalized.append((seq, name, args))
+
+        async def _run_one(seq: int, name: str, args: dict[str, Any]) -> tuple[int, str, dict[str, Any], Any, int, bool]:
+            existing = self._history_by_seq.get(seq)
+            if existing is not None:
+                ev_type = existing.get("eventType", "")
+                ev_step = existing.get("stepName", "")
+                if ev_type != "EVENT_TYPE_TOOL_COMPLETED" or ev_step != name:
+                    raise NonDeterminismError(
+                        f"Replay mismatch at seq={seq}: history has ({ev_type}, {ev_step!r}), "
+                        f"but parallel batch invoked tool {name!r}"
+                    )
+                self._replayed_steps += 1
+                payload = self._parse_event_payload(existing)
+                return (seq, name, args, payload.get("output"), 0, True)
+
+            fn = self._tools.get(name)
+            if fn is None:
+                raise DuragentError(f"Tool {name!r} is not registered on this Runtime")
+            idem_key = make_idempotency_key(self.run_id, seq, "tool", name)
+            start = time.perf_counter()
+            res = await self._invoke_tool_callable(fn, args, idem_key)
+            latency_ms = max(1, int((time.perf_counter() - start) * 1000))
+            return (seq, name, args, res, latency_ms, False)
+
+        batch_results = await asyncio.gather(*[_run_one(seq, name, args) for seq, name, args in normalized])
+
+        outputs: list[Any] = []
+        for seq, name, args, res, latency_ms, was_replayed in batch_results:
+            if not was_replayed and self._client is not None:
+                idem_key = make_idempotency_key(self.run_id, seq, "tool", name)
+                resp = await self._client.append_event(
+                    run_id=self.run_id,
+                    worker_id=self.worker_id,
+                    seq=seq,
+                    event_type="EVENT_TYPE_TOOL_COMPLETED",
+                    step_name=name,
+                    idempotency_key=idem_key,
+                    payload={"tool": name, "purity": "READ_ONLY", "input": args, "output": res},
+                    latency_ms=latency_ms,
+                )
+                if resp.get("deduplicated") and resp.get("event"):
+                    res = self._parse_event_payload(resp["event"]).get("output")
+            outputs.append(res)
+        return outputs
+
     async def sleep(self, duration: str | float | timedelta) -> None:
         """Suspend the agent with zero worker memory until duration elapses."""
         seq = self._next_seq()
