@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: duragent-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-duragent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-duragent}
+      POSTGRES_DB: ${POSTGRES_DB:-duragent}
+    ports:
+      - "${DURAGENT_PG_PORT:-55432}:5432"
+    volumes:
+      - duragent_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-duragent} -d ${POSTGRES_DB:-duragent}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  duragent_pgdata:

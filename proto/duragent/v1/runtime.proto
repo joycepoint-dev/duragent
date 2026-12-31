@@ -1,0 +1,303 @@
+syntax = "proto3";
+
+package duragent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1;duragentv1";
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUN_STATUS_QUEUED = 1;
+  RUN_STATUS_RUNNING = 2;
+  RUN_STATUS_SUSPENDED = 3;
+  RUN_STATUS_COMPLETED = 4;
+  RUN_STATUS_FAILED = 5;
+  RUN_STATUS_CANCELED = 6;
+}
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_RUN_STARTED = 1;
+  EVENT_TYPE_LLM_COMPLETED = 2;
+  EVENT_TYPE_TOOL_COMPLETED = 3;
+  EVENT_TYPE_SLEEP_STARTED = 4;
+  EVENT_TYPE_TIMER_FIRED = 5;
+  EVENT_TYPE_SIGNAL_RECEIVED = 6;
+  EVENT_TYPE_CHILD_SPAWNED = 7;
+  EVENT_TYPE_CHILD_COMPLETED = 8;
+  EVENT_TYPE_RUN_COMPLETED = 9;
+  EVENT_TYPE_RUN_FAILED = 10;
+  EVENT_TYPE_RUN_CANCELED = 11;
+}
+
+enum ToolPurity {
+  TOOL_PURITY_UNSPECIFIED = 0;
+  TOOL_PURITY_READ_ONLY = 1;
+  TOOL_PURITY_IDEMPOTENT = 2;
+  TOOL_PURITY_SIDE_EFFECT = 3;
+}
+
+message AgentRun {
+  string run_id = 1;
+  string parent_run_id = 2;
+  string root_run_id = 3;
+  string forked_from_run = 4;
+  int32 forked_from_seq = 5;
+  string agent_type = 6;
+  string workflow_version = 7;
+  RunStatus status = 8;
+  int32 priority = 9;
+  string input_json = 10;
+  string output_json = 11;
+  string error_message = 12;
+  int32 current_seq = 13;
+  int32 max_steps = 14;
+  double budget_usd_limit = 15;
+  double budget_usd_used = 16;
+  string waiting_signal = 17;
+  google.protobuf.Timestamp wake_at = 18;
+  string lease_owner = 19;
+  google.protobuf.Timestamp lease_expires_at = 20;
+  google.protobuf.Timestamp created_at = 21;
+  google.protobuf.Timestamp updated_at = 22;
+}
+
+message RunEvent {
+  string run_id = 1;
+  int32 seq = 2;
+  EventType event_type = 3;
+  string step_name = 4;
+  string idempotency_key = 5;
+  string payload_json = 6;
+  double cost_usd = 7;
+  int32 prompt_tokens = 8;
+  int32 completion_tokens = 9;
+  int32 latency_ms = 10;
+  google.protobuf.Timestamp created_at = 11;
+}
+
+message RunSignal {
+  string signal_id = 1;
+  string target_run_id = 2;
+  string signal_name = 3;
+  string payload_json = 4;
+  google.protobuf.Timestamp consumed_at = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  string status = 1;
+  string version = 2;
+}
+
+message SubmitRunRequest {
+  string agent_type = 1;
+  string workflow_version = 2;
+  string input_json = 3;
+  int32 priority = 4;
+  int32 max_steps = 5;
+  double budget_usd_limit = 6;
+  string parent_run_id = 7;
+}
+
+message SubmitRunResponse {
+  AgentRun run = 1;
+}
+
+message GetRunRequest {
+  string run_id = 1;
+  bool include_events = 2;
+}
+
+message GetRunResponse {
+  AgentRun run = 1;
+  repeated RunEvent events = 2;
+}
+
+message ListRunsRequest {
+  RunStatus status_filter = 1;
+  string agent_type = 2;
+  int32 limit = 3;
+  int32 offset = 4;
+}
+
+message ListRunsResponse {
+  repeated AgentRun runs = 1;
+}
+
+message CancelRunRequest {
+  string run_id = 1;
+  bool cascade = 2;
+  string reason = 3;
+}
+
+message CancelRunResponse {
+  int32 canceled_count = 1;
+}
+
+message SendSignalRequest {
+  string target_run_id = 1;
+  string signal_name = 2;
+  string payload_json = 3;
+}
+
+message SendSignalResponse {
+  RunSignal signal = 1;
+  bool run_woken = 2;
+}
+
+message ForkRunRequest {
+  string source_run_id = 1;
+  int32 from_seq = 2;
+  string override_model = 3;
+  string override_input_json = 4;
+  map<int32, string> override_event_payloads = 5;
+}
+
+message ForkRunResponse {
+  AgentRun run = 1;
+}
+
+message PollTaskRequest {
+  string worker_id = 1;
+  repeated string agent_types = 2;
+  int32 lease_seconds = 3;
+}
+
+message PollTaskResponse {
+  bool has_task = 1;
+  AgentRun run = 2;
+  repeated RunEvent events = 3;
+}
+
+message HeartbeatTaskRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  int32 lease_seconds = 3;
+}
+
+message HeartbeatTaskResponse {
+  bool lease_valid = 1;
+  google.protobuf.Timestamp lease_expires_at = 2;
+}
+
+message AppendEventRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  int32 seq = 3;
+  EventType event_type = 4;
+  string step_name = 5;
+  string idempotency_key = 6;
+  string payload_json = 7;
+  double cost_usd = 8;
+  int32 prompt_tokens = 9;
+  int32 completion_tokens = 10;
+  int32 latency_ms = 11;
+}
+
+message AppendEventResponse {
+  RunEvent event = 1;
+  bool deduplicated = 2;
+}
+
+message InvokeLLMRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  int32 seq = 3;
+  string model = 4;
+  string messages_json = 5;
+  string response_schema_json = 6;
+  string prefix_hash = 7;
+}
+
+message InvokeLLMResponse {
+  RunEvent event = 1;
+  string content_json = 2;
+  bool deduplicated = 3;
+}
+
+message ExecuteToolRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  int32 seq = 3;
+  string tool_name = 4;
+  ToolPurity purity = 5;
+  string request_json = 6;
+  string idempotency_key = 7;
+}
+
+message ExecuteToolResponse {
+  RunEvent event = 1;
+  string response_json = 2;
+  bool deduplicated = 3;
+}
+
+message SuspendRunRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  int32 seq = 3;
+  string waiting_signal = 4;
+  int64 timeout_ms = 5;
+}
+
+message SuspendRunResponse {
+  AgentRun run = 1;
+  bool already_signaled = 2;
+  RunSignal signal = 3;
+}
+
+message CompleteRunRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  string output_json = 3;
+}
+
+message CompleteRunResponse {
+  AgentRun run = 1;
+}
+
+message FailRunRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  string error_message = 3;
+}
+
+message FailRunResponse {
+  AgentRun run = 1;
+}
+
+message SpawnChildRequest {
+  string parent_run_id = 1;
+  string worker_id = 2;
+  int32 seq = 3;
+  string child_agent_type = 4;
+  string workflow_version = 5;
+  string input_json = 6;
+}
+
+message SpawnChildResponse {
+  AgentRun child_run = 1;
+  RunEvent event = 2;
+}
+
+service DuragentService {
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+  rpc SubmitRun(SubmitRunRequest) returns (SubmitRunResponse);
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  rpc SendSignal(SendSignalRequest) returns (SendSignalResponse);
+  rpc ForkRun(ForkRunRequest) returns (ForkRunResponse);
+  rpc PollTask(PollTaskRequest) returns (PollTaskResponse);
+  rpc HeartbeatTask(HeartbeatTaskRequest) returns (HeartbeatTaskResponse);
+  rpc AppendEvent(AppendEventRequest) returns (AppendEventResponse);
+  rpc InvokeLLM(InvokeLLMRequest) returns (InvokeLLMResponse);
+  rpc ExecuteTool(ExecuteToolRequest) returns (ExecuteToolResponse);
+  rpc SuspendRun(SuspendRunRequest) returns (SuspendRunResponse);
+  rpc CompleteRun(CompleteRunRequest) returns (CompleteRunResponse);
+  rpc FailRun(FailRunRequest) returns (FailRunResponse);
+  rpc SpawnChild(SpawnChildRequest) returns (SpawnChildResponse);
+}

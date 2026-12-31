@@ -1,0 +1,48 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Go
+bin/
+dist/
+coverage.out
+*.test
+*.out
+kernel/bin/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+sdk/python/build/
+sdk/python/dist/
+
+# Node / Web UI
+ui/node_modules/
+ui/dist/
+ui/.vite/
+npm-debug.log*
+pnpm-debug.log*
+
+# Logs & temporary artifacts
+*.log
+tmp/
+.tmp/

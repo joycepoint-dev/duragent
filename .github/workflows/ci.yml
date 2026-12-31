@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  proto-check:
+    name: Protobuf Lint & Codegen Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: kernel/go.sum
+
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          version: "1.76.0"
+
+      - name: Install Protobuf Go plugins
+        run: |
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
+          go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.18.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Lint and verify generated code is up-to-date
+        working-directory: proto
+        run: |
+          buf lint
+          buf generate
+          git diff --exit-code ../kernel/gen
+
+  kernel-test:
+    name: Go Kernel Build, Vet & Race Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: duragent
+          POSTGRES_PASSWORD: duragent
+          POSTGRES_DB: duragent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U duragent -d duragent"
+          --health-interval=3s
+          --health-timeout=3s
+          --health-retries=20
+    env:
+      DATABASE_URL: postgres://duragent:duragent@localhost:5432/duragent?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: kernel/go.sum
+
+      - name: Vet & Build
+        working-directory: kernel
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: Run migrations twice (idempotency check)
+        working-directory: kernel
+        run: |
+          go run ./cmd/duragentd --migrate-only
+          go run ./cmd/duragentd --migrate-only
+
+      - name: Test with race detector
+        working-directory: kernel
+        run: go test -race -v ./...
+
+  python-sdk-test:
+    name: Python SDK Lint & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python SDK & dev dependencies
+        working-directory: sdk/python
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint & Byte-compile Check
+        working-directory: sdk/python
+        run: |
+          ruff check duragent tests
+          python -m compileall -q duragent tests
+
+      - name: Run pytest
+        working-directory: sdk/python
+        run: pytest -v
