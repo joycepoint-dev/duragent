@@ -13,6 +13,7 @@ import (
 	duragentv1 "github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1"
 	"github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1/duragentv1connect"
 	"github.com/joycepoint-dev/duragent/kernel/internal/llmrouter"
+	"github.com/joycepoint-dev/duragent/kernel/internal/replay"
 	"github.com/joycepoint-dev/duragent/kernel/internal/store"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -23,6 +24,7 @@ type Handler struct {
 
 	version string
 	store   *store.Store
+	replay  *replay.Engine
 	llm     llmrouter.Provider
 	logger  *slog.Logger
 }
@@ -38,6 +40,7 @@ func NewHandler(version string, st *store.Store, llm llmrouter.Provider, logger 
 	return &Handler{
 		version: version,
 		store:   st,
+		replay:  replay.NewEngine(st),
 		llm:     llm,
 		logger:  logger,
 	}
@@ -57,6 +60,8 @@ func mapStoreError(err error) error {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	case errors.Is(err, store.ErrInvalidState):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, store.ErrRunCanceled):
+		return connect.NewError(connect.CodeCanceled, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}
@@ -159,7 +164,9 @@ func (h *Handler) PollTask(
 	if req.Msg.WorkerId == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("worker_id is required"))
 	}
-	run, events, err := h.store.PollTask(ctx, req.Msg.WorkerId, req.Msg.AgentTypes, req.Msg.LeaseSeconds)
+	run, events, err := h.store.PollTaskWithVersions(
+		ctx, req.Msg.WorkerId, req.Msg.AgentTypes, req.Msg.AgentVersions, req.Msg.LeaseSeconds,
+	)
 	if err != nil {
 		return nil, mapStoreError(err)
 	}
@@ -256,15 +263,26 @@ func (h *Handler) InvokeLLM(
 		return nil, mapStoreError(err)
 	}
 
-	// 2. Verify worker lease, step limit, and remaining USD budget before calling LLM.
-	if _, err := h.store.VerifyLeaseAndBudget(ctx, msg.RunId, msg.WorkerId, msg.Seq); err != nil {
+	// 2. Verify worker lease, step limit, and remaining shared tree USD budget before calling LLM.
+	run, err := h.store.VerifyLeaseAndBudget(ctx, msg.RunId, msg.WorkerId, msg.Seq)
+	if err != nil {
 		return nil, mapStoreError(err)
+	}
+
+	// Apply time-travel fork model/prompt overrides transparently when present on the run.
+	effectiveModel := msg.Model
+	if run.OverrideModel != nil && *run.OverrideModel != "" {
+		effectiveModel = *run.OverrideModel
+	}
+	effectiveMessages := msg.MessagesJson
+	if run.OverridePrompt != nil && *run.OverridePrompt != "" {
+		effectiveMessages = prependSystemPrompt(msg.MessagesJson, *run.OverridePrompt)
 	}
 
 	// 3. Call configured LLM provider (Mock or OpenAI-compatible).
 	llmResp, err := h.llm.Invoke(ctx, llmrouter.InvokeRequest{
-		Model:              msg.Model,
-		MessagesJSON:       msg.MessagesJson,
+		Model:              effectiveModel,
+		MessagesJSON:       effectiveMessages,
 		ResponseSchemaJSON: msg.ResponseSchemaJson,
 		PrefixHash:         msg.PrefixHash,
 	})
@@ -274,7 +292,7 @@ func (h *Handler) InvokeLLM(
 
 	// 4. Durably record LLM_COMPLETED in WAL and deduct cost atomically.
 	payloadObj := map[string]any{
-		"model":    msg.Model,
+		"model":    effectiveModel,
 		"provider": llmResp.Provider,
 		"content":  json.RawMessage(llmResp.ContentJSON),
 	}
@@ -283,7 +301,7 @@ func (h *Handler) InvokeLLM(
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 
-	idemSum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:llm:%s", msg.RunId, msg.Seq, msg.Model)))
+	idemSum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:llm:%s", msg.RunId, msg.Seq, effectiveModel)))
 	idemKey := hex.EncodeToString(idemSum[:])
 
 	ev, dedup, err := h.store.AppendEvent(ctx, store.AppendEventParams{
@@ -291,7 +309,7 @@ func (h *Handler) InvokeLLM(
 		WorkerID:         msg.WorkerId,
 		Seq:              msg.Seq,
 		EventType:        store.EventLLMCompleted,
-		StepName:         msg.Model,
+		StepName:         effectiveModel,
 		IdempotencyKey:   idemKey,
 		Payload:          payloadBytes,
 		CostUSD:          llmResp.CostUSD,
@@ -462,4 +480,95 @@ func (h *Handler) CommitToolExecution(
 		Event:        runEventToProto(ev),
 		Deduplicated: dedup,
 	}), nil
+}
+
+func (h *Handler) ForkRun(
+	ctx context.Context,
+	req *connect.Request[duragentv1.ForkRunRequest],
+) (*connect.Response[duragentv1.ForkRunResponse], error) {
+	msg := req.Msg
+	if msg.SourceRunId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("source_run_id is required"))
+	}
+	forked, err := h.replay.Fork(ctx, replay.ForkRequest{
+		SourceRunID:           msg.SourceRunId,
+		FromSeq:               msg.FromSeq,
+		OverrideModel:         msg.OverrideModel,
+		OverridePrompt:        msg.OverridePrompt,
+		OverrideInputJSON:     msg.OverrideInputJson,
+		OverrideEventPayloads: msg.OverrideEventPayloads,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	h.logger.Info("run forked",
+		"source_run_id", msg.SourceRunId,
+		"forked_run_id", forked.RunID,
+		"from_seq", msg.FromSeq,
+	)
+	return connect.NewResponse(&duragentv1.ForkRunResponse{
+		Run: agentRunToProto(forked),
+	}), nil
+}
+
+func (h *Handler) CancelRun(
+	ctx context.Context,
+	req *connect.Request[duragentv1.CancelRunRequest],
+) (*connect.Response[duragentv1.CancelRunResponse], error) {
+	if req.Msg.RunId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id is required"))
+	}
+	canceled, err := h.store.CancelRun(ctx, req.Msg.RunId, req.Msg.Cascade, req.Msg.Reason)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	h.logger.Info("run canceled", "run_id", req.Msg.RunId, "cascade", req.Msg.Cascade, "canceled_count", canceled)
+	return connect.NewResponse(&duragentv1.CancelRunResponse{
+		CanceledCount: canceled,
+	}), nil
+}
+
+func (h *Handler) SpawnChild(
+	ctx context.Context,
+	req *connect.Request[duragentv1.SpawnChildRequest],
+) (*connect.Response[duragentv1.SpawnChildResponse], error) {
+	msg := req.Msg
+	if msg.ParentRunId == "" || msg.Seq <= 0 || msg.ChildAgentType == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("parent_run_id, seq > 0, and child_agent_type are required"))
+	}
+	child, ev, err := h.store.SpawnChild(ctx, store.SpawnChildParams{
+		ParentRunID:     msg.ParentRunId,
+		WorkerID:        msg.WorkerId,
+		Seq:             msg.Seq,
+		ChildAgentType:  msg.ChildAgentType,
+		WorkflowVersion: msg.WorkflowVersion,
+		InputPayload:    json.RawMessage(msg.InputJson),
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	h.logger.Info("child run spawned",
+		"parent_run_id", msg.ParentRunId,
+		"child_run_id", child.RunID,
+		"child_agent_type", child.AgentType,
+	)
+	return connect.NewResponse(&duragentv1.SpawnChildResponse{
+		ChildRun: agentRunToProto(child),
+		Event:    runEventToProto(ev),
+	}), nil
+}
+
+func prependSystemPrompt(messagesJSON, overridePrompt string) string {
+	var msgs []map[string]any
+	if err := json.Unmarshal([]byte(messagesJSON), &msgs); err != nil {
+		return messagesJSON
+	}
+	out := make([]map[string]any, 0, len(msgs)+1)
+	out = append(out, map[string]any{"role": "system", "content": overridePrompt})
+	out = append(out, msgs...)
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return messagesJSON
+	}
+	return string(raw)
 }

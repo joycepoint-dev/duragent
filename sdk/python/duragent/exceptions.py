@@ -16,7 +16,19 @@ class BudgetExceededError(DuragentError):
 
 
 class SignalTimeoutError(DuragentError):
-    """Raised when ctx.wait_signal exceeds its configured timeout."""
+    """Raised when ctx.wait_signal or ctx.wait_child exceeds its configured timeout."""
+
+
+class VersionMismatchError(DuragentError):
+    """Raised when a worker encounters an incompatible workflow_version."""
+
+
+class RunCanceledError(DuragentError):
+    """Raised when a run or its parent tree has been canceled."""
+
+
+class ChildRunError(DuragentError):
+    """Raised when a spawned child agent terminates in FAILED state."""
 
 
 class SuspendSignal(BaseException):

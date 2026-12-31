@@ -133,8 +133,8 @@ def _spawn_kernel_proc(bin_path: Path, port: int, database_url: str) -> subproce
             "--timer-interval",
             "100ms",
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
 

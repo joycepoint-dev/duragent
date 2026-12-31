@@ -235,6 +235,8 @@ type AgentRun struct {
 	LeaseExpiresAt  *timestamppb.Timestamp `protobuf:"bytes,20,opt,name=lease_expires_at,json=leaseExpiresAt,proto3" json:"lease_expires_at,omitempty"`
 	CreatedAt       *timestamppb.Timestamp `protobuf:"bytes,21,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt       *timestamppb.Timestamp `protobuf:"bytes,22,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	OverrideModel   string                 `protobuf:"bytes,23,opt,name=override_model,json=overrideModel,proto3" json:"override_model,omitempty"`
+	OverridePrompt  string                 `protobuf:"bytes,24,opt,name=override_prompt,json=overridePrompt,proto3" json:"override_prompt,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -421,6 +423,20 @@ func (x *AgentRun) GetUpdatedAt() *timestamppb.Timestamp {
 		return x.UpdatedAt
 	}
 	return nil
+}
+
+func (x *AgentRun) GetOverrideModel() string {
+	if x != nil {
+		return x.OverrideModel
+	}
+	return ""
+}
+
+func (x *AgentRun) GetOverridePrompt() string {
+	if x != nil {
+		return x.OverridePrompt
+	}
+	return ""
 }
 
 type RunEvent struct {
@@ -1294,6 +1310,7 @@ type ForkRunRequest struct {
 	OverrideModel         string                 `protobuf:"bytes,3,opt,name=override_model,json=overrideModel,proto3" json:"override_model,omitempty"`
 	OverrideInputJson     string                 `protobuf:"bytes,4,opt,name=override_input_json,json=overrideInputJson,proto3" json:"override_input_json,omitempty"`
 	OverrideEventPayloads map[int32]string       `protobuf:"bytes,5,rep,name=override_event_payloads,json=overrideEventPayloads,proto3" json:"override_event_payloads,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	OverridePrompt        string                 `protobuf:"bytes,6,opt,name=override_prompt,json=overridePrompt,proto3" json:"override_prompt,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -1363,6 +1380,13 @@ func (x *ForkRunRequest) GetOverrideEventPayloads() map[int32]string {
 	return nil
 }
 
+func (x *ForkRunRequest) GetOverridePrompt() string {
+	if x != nil {
+		return x.OverridePrompt
+	}
+	return ""
+}
+
 type ForkRunResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Run           *AgentRun              `protobuf:"bytes,1,opt,name=run,proto3" json:"run,omitempty"`
@@ -1412,6 +1436,7 @@ type PollTaskRequest struct {
 	WorkerId      string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
 	AgentTypes    []string               `protobuf:"bytes,2,rep,name=agent_types,json=agentTypes,proto3" json:"agent_types,omitempty"`
 	LeaseSeconds  int32                  `protobuf:"varint,3,opt,name=lease_seconds,json=leaseSeconds,proto3" json:"lease_seconds,omitempty"`
+	AgentVersions []string               `protobuf:"bytes,4,rep,name=agent_versions,json=agentVersions,proto3" json:"agent_versions,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1465,6 +1490,13 @@ func (x *PollTaskRequest) GetLeaseSeconds() int32 {
 		return x.LeaseSeconds
 	}
 	return 0
+}
+
+func (x *PollTaskRequest) GetAgentVersions() []string {
+	if x != nil {
+		return x.AgentVersions
+	}
+	return nil
 }
 
 type PollTaskResponse struct {
@@ -2955,7 +2987,7 @@ var File_duragent_v1_runtime_proto protoreflect.FileDescriptor
 
 const file_duragent_v1_runtime_proto_rawDesc = "" +
 	"\n" +
-	"\x19duragent/v1/runtime.proto\x12\vduragent.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xf9\x06\n" +
+	"\x19duragent/v1/runtime.proto\x12\vduragent.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc9\a\n" +
 	"\bAgentRun\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\"\n" +
 	"\rparent_run_id\x18\x02 \x01(\tR\vparentRunId\x12\x1e\n" +
@@ -2986,7 +3018,9 @@ const file_duragent_v1_runtime_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x15 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\x16 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\x9a\x03\n" +
+	"updated_at\x18\x16 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12%\n" +
+	"\x0eoverride_model\x18\x17 \x01(\tR\roverrideModel\x12'\n" +
+	"\x0foverride_prompt\x18\x18 \x01(\tR\x0eoverridePrompt\"\x9a\x03\n" +
 	"\bRunEvent\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x05R\x03seq\x125\n" +
@@ -3056,23 +3090,25 @@ const file_duragent_v1_runtime_proto_rawDesc = "" +
 	"\fpayload_json\x18\x03 \x01(\tR\vpayloadJson\"a\n" +
 	"\x12SendSignalResponse\x12.\n" +
 	"\x06signal\x18\x01 \x01(\v2\x16.duragent.v1.RunSignalR\x06signal\x12\x1b\n" +
-	"\trun_woken\x18\x02 \x01(\bR\brunWoken\"\xe0\x02\n" +
+	"\trun_woken\x18\x02 \x01(\bR\brunWoken\"\x89\x03\n" +
 	"\x0eForkRunRequest\x12\"\n" +
 	"\rsource_run_id\x18\x01 \x01(\tR\vsourceRunId\x12\x19\n" +
 	"\bfrom_seq\x18\x02 \x01(\x05R\afromSeq\x12%\n" +
 	"\x0eoverride_model\x18\x03 \x01(\tR\roverrideModel\x12.\n" +
 	"\x13override_input_json\x18\x04 \x01(\tR\x11overrideInputJson\x12n\n" +
-	"\x17override_event_payloads\x18\x05 \x03(\v26.duragent.v1.ForkRunRequest.OverrideEventPayloadsEntryR\x15overrideEventPayloads\x1aH\n" +
+	"\x17override_event_payloads\x18\x05 \x03(\v26.duragent.v1.ForkRunRequest.OverrideEventPayloadsEntryR\x15overrideEventPayloads\x12'\n" +
+	"\x0foverride_prompt\x18\x06 \x01(\tR\x0eoverridePrompt\x1aH\n" +
 	"\x1aOverrideEventPayloadsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\":\n" +
 	"\x0fForkRunResponse\x12'\n" +
-	"\x03run\x18\x01 \x01(\v2\x15.duragent.v1.AgentRunR\x03run\"t\n" +
+	"\x03run\x18\x01 \x01(\v2\x15.duragent.v1.AgentRunR\x03run\"\x9b\x01\n" +
 	"\x0fPollTaskRequest\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12\x1f\n" +
 	"\vagent_types\x18\x02 \x03(\tR\n" +
 	"agentTypes\x12#\n" +
-	"\rlease_seconds\x18\x03 \x01(\x05R\fleaseSeconds\"\x85\x01\n" +
+	"\rlease_seconds\x18\x03 \x01(\x05R\fleaseSeconds\x12%\n" +
+	"\x0eagent_versions\x18\x04 \x03(\tR\ragentVersions\"\x85\x01\n" +
 	"\x10PollTaskResponse\x12\x19\n" +
 	"\bhas_task\x18\x01 \x01(\bR\ahasTask\x12'\n" +
 	"\x03run\x18\x02 \x01(\v2\x15.duragent.v1.AgentRunR\x03run\x12-\n" +

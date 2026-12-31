@@ -15,8 +15,10 @@ from typing import Any, TypeVar, overload
 from pydantic import BaseModel
 
 from duragent.exceptions import (
+    ChildRunError,
     DuragentError,
     NonDeterminismError,
+    RunCanceledError,
     SignalTimeoutError,
     SuspendSignal,
 )
@@ -355,6 +357,72 @@ class AgentContext:
             f"waiting for signal {name!r}",
             waiting_signal=name,
             timeout_ms=timeout_ms,
+        )
+
+    async def spawn(
+        self,
+        agent_type: str,
+        input_data: dict[str, Any] | None = None,
+        *,
+        version: str = "v1",
+    ) -> str:
+        """Spawn a durable child agent sharing this run's root budget tree."""
+        seq = self._next_seq()
+        existing = self._history_by_seq.get(seq)
+        if existing is not None:
+            ev_type = existing.get("eventType", "")
+            ev_step = existing.get("stepName", "")
+            if ev_type != "EVENT_TYPE_CHILD_SPAWNED" or ev_step != agent_type:
+                raise NonDeterminismError(
+                    f"Replay mismatch at seq={seq}: history has ({ev_type}, {ev_step!r}), "
+                    f"but code called ctx.spawn({agent_type!r})"
+                )
+            self._replayed_steps += 1
+            payload = self._parse_event_payload(existing)
+            return str(payload["child_run_id"])
+
+        if self._client is None:
+            raise DuragentError("AgentContext requires a KernelClient to invoke ctx.spawn")
+
+        resp = await self._client.spawn_child(
+            parent_run_id=self.run_id,
+            worker_id=self.worker_id,
+            seq=seq,
+            child_agent_type=agent_type,
+            input_data=input_data,
+            workflow_version=version,
+        )
+        return str(resp["childRun"]["runId"])
+
+    async def wait_child(
+        self,
+        child_run_id: str,
+        *,
+        timeout: str | float | timedelta | None = "5m",
+        cancel_on_timeout: bool = True,
+    ) -> Any:
+        """Suspend until child_run_id reaches a terminal state (with timeout deadlock guard)."""
+        signal_name = f"child_completed:{child_run_id}"
+        try:
+            res = await self.wait_signal(signal_name, timeout=timeout)
+        except SignalTimeoutError:
+            if cancel_on_timeout and self._client is not None and hasattr(self._client, "cancel_run"):
+                await self._client.cancel_run(
+                    run_id=child_run_id,
+                    cascade=True,
+                    reason="parent wait_child timed out",
+                )
+            raise
+
+        status = str(res.get("status", ""))
+        if status == "COMPLETED":
+            return res.get("output")
+        if status == "CANCELED":
+            raise RunCanceledError(
+                f"Child run {child_run_id} was canceled: {res.get('error', '')}"
+            )
+        raise ChildRunError(
+            f"Child run {child_run_id} failed (status={status}): {res.get('error', '')}"
         )
 
     @overload

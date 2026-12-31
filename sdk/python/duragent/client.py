@@ -8,7 +8,12 @@ from typing import Any, Self
 
 import httpx
 
-from duragent.exceptions import BudgetExceededError, DuragentError, NonDeterminismError
+from duragent.exceptions import (
+    BudgetExceededError,
+    DuragentError,
+    NonDeterminismError,
+    RunCanceledError,
+)
 
 
 class KernelClient:
@@ -43,8 +48,10 @@ class KernelClient:
         lower = message.lower()
         if "non-deterministic" in lower:
             raise NonDeterminismError(f"{method} failed ({code}): {message}")
-        if "budget" in lower or "max steps" in lower:
+        if "budget" in lower or "max steps" in lower or "max_steps" in lower:
             raise BudgetExceededError(f"{method} failed ({code}): {message}")
+        if code == "canceled" or "canceled" in lower:
+            raise RunCanceledError(f"{method} failed ({code}): {message}")
         raise DuragentError(f"{method} failed ({resp.status_code}/{code}): {message}")
 
     async def health_check(self) -> dict[str, Any]:
@@ -96,6 +103,7 @@ class KernelClient:
         *,
         worker_id: str,
         agent_types: list[str] | None = None,
+        agent_versions: list[str] | None = None,
         lease_seconds: int = 30,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -104,6 +112,8 @@ class KernelClient:
         }
         if agent_types:
             payload["agentTypes"] = agent_types
+        if agent_versions:
+            payload["agentVersions"] = agent_versions
         return await self.call("PollTask", payload)
 
     async def heartbeat_task(
@@ -297,6 +307,71 @@ class KernelClient:
                 "errorMessage": error_message,
                 "compensated": compensated,
                 "latencyMs": latency_ms,
+            },
+        )
+
+    async def fork_run(
+        self,
+        *,
+        source_run_id: str,
+        from_seq: int,
+        override_model: str = "",
+        override_prompt: str = "",
+        override_input: dict[str, Any] | None = None,
+        override_event_payloads: dict[int, Any] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "sourceRunId": source_run_id,
+            "fromSeq": from_seq,
+        }
+        if override_model:
+            req["overrideModel"] = override_model
+        if override_prompt:
+            req["overridePrompt"] = override_prompt
+        if override_input is not None:
+            req["overrideInputJson"] = json.dumps(override_input)
+        if override_event_payloads:
+            req["overrideEventPayloads"] = {
+                str(k): (v if isinstance(v, str) else json.dumps(v))
+                for k, v in override_event_payloads.items()
+            }
+        return await self.call("ForkRun", req)
+
+    async def cancel_run(
+        self,
+        *,
+        run_id: str,
+        cascade: bool = True,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        return await self.call(
+            "CancelRun",
+            {
+                "runId": run_id,
+                "cascade": cascade,
+                "reason": reason,
+            },
+        )
+
+    async def spawn_child(
+        self,
+        *,
+        parent_run_id: str,
+        worker_id: str,
+        seq: int,
+        child_agent_type: str,
+        input_data: dict[str, Any] | None = None,
+        workflow_version: str = "v1",
+    ) -> dict[str, Any]:
+        return await self.call(
+            "SpawnChild",
+            {
+                "parentRunId": parent_run_id,
+                "workerId": worker_id,
+                "seq": seq,
+                "childAgentType": child_agent_type,
+                "workflowVersion": workflow_version,
+                "inputJson": json.dumps(input_data or {}),
             },
         )
 

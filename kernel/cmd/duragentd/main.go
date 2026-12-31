@@ -22,7 +22,7 @@ import (
 	"golang.org/x/net/http2/h2c"
 )
 
-const kernelVersion = "0.3.0-durable-scheduler"
+const kernelVersion = "0.4.0-fork-multiagent"
 
 func main() {
 	var (

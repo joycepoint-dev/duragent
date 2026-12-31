@@ -201,8 +201,8 @@ def start_kernel(bin_path: Path, port: int, database_url: str, external_url: str
             "--llm-api-key",
             "chaos-test-key",
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
 
@@ -220,8 +220,8 @@ def start_worker(kernel_url: str, external_url: str, worker_id: str, crash_after
     return subprocess.Popen(
         [sys.executable, str(WORKER_SCRIPT)],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
 

@@ -61,6 +61,8 @@ message AgentRun {
   google.protobuf.Timestamp lease_expires_at = 20;
   google.protobuf.Timestamp created_at = 21;
   google.protobuf.Timestamp updated_at = 22;
+  string override_model = 23;
+  string override_prompt = 24;
 }
 
 message RunEvent {
@@ -155,6 +157,7 @@ message ForkRunRequest {
   string override_model = 3;
   string override_input_json = 4;
   map<int32, string> override_event_payloads = 5;
+  string override_prompt = 6;
 }
 
 message ForkRunResponse {
@@ -165,6 +168,7 @@ message PollTaskRequest {
   string worker_id = 1;
   repeated string agent_types = 2;
   int32 lease_seconds = 3;
+  repeated string agent_versions = 4;
 }
 
 message PollTaskResponse {

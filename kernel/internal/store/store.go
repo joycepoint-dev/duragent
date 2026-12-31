@@ -50,7 +50,9 @@ const agentRunSelectCols = `
 	lease_owner,
 	lease_expires_at,
 	created_at,
-	updated_at`
+	updated_at,
+	override_model,
+	override_prompt`
 
 func scanAgentRun(row pgx.Row) (*AgentRun, error) {
 	var r AgentRun
@@ -77,6 +79,8 @@ func scanAgentRun(row pgx.Row) (*AgentRun, error) {
 		&r.LeaseExpiresAt,
 		&r.CreatedAt,
 		&r.UpdatedAt,
+		&r.OverrideModel,
+		&r.OverridePrompt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -260,9 +264,21 @@ func (s *Store) ListRuns(ctx context.Context, filter ListRunsFilter) ([]AgentRun
 	return runs, rows.Err()
 }
 
-// PollTask claims the highest-priority runnable task (QUEUED or expired RUNNING lease)
-// using FOR UPDATE SKIP LOCKED and returns the run plus its full WAL history.
+// PollTask claims the highest-priority runnable task matching agentTypes.
 func (s *Store) PollTask(ctx context.Context, workerID string, agentTypes []string, leaseSeconds int32) (*AgentRun, []RunEvent, error) {
+	return s.PollTaskWithVersions(ctx, workerID, agentTypes, nil, leaseSeconds)
+}
+
+// PollTaskWithVersions claims the highest-priority runnable task (QUEUED or expired RUNNING lease)
+// using FOR UPDATE SKIP LOCKED. When agentVersions (e.g. "refund_agent@v1") is provided, it
+// enforces workflow_version pinning so workers never claim incompatible versions.
+func (s *Store) PollTaskWithVersions(
+	ctx context.Context,
+	workerID string,
+	agentTypes []string,
+	agentVersions []string,
+	leaseSeconds int32,
+) (*AgentRun, []RunEvent, error) {
 	if strings.TrimSpace(workerID) == "" {
 		return nil, nil, fmt.Errorf("worker_id is required")
 	}
@@ -278,7 +294,18 @@ func (s *Store) PollTask(ctx context.Context, workerID string, agentTypes []stri
 
 	var query string
 	var args []any
-	if len(agentTypes) > 0 {
+	switch {
+	case len(agentVersions) > 0:
+		query = `
+SELECT run_id::text
+FROM agent_runs
+WHERE (status = 'QUEUED' OR (status = 'RUNNING' AND lease_expires_at <= NOW()))
+  AND (agent_type || '@' || workflow_version) = ANY($1::text[])
+ORDER BY priority DESC, created_at ASC
+FOR UPDATE SKIP LOCKED
+LIMIT 1`
+		args = []any{agentVersions}
+	case len(agentTypes) > 0:
 		query = `
 SELECT run_id::text
 FROM agent_runs
@@ -288,7 +315,7 @@ ORDER BY priority DESC, created_at ASC
 FOR UPDATE SKIP LOCKED
 LIMIT 1`
 		args = []any{agentTypes}
-	} else {
+	default:
 		query = `
 SELECT run_id::text
 FROM agent_runs
@@ -362,13 +389,22 @@ WHERE run_id = $1::uuid AND seq = $2`,
 	))
 }
 
-// VerifyLeaseAndBudget checks that the worker holds an active lease and budget/steps remain.
+// VerifyLeaseAndBudget checks that the worker holds an active lease and that the
+// shared root_run_id tree has remaining USD and step budget. If the tree budget is
+// exhausted, it cascade-cancels the entire tree atomically.
 func (s *Store) VerifyLeaseAndBudget(ctx context.Context, runID, workerID string, seq int32) (*AgentRun, error) {
-	run, err := scanAgentRun(s.pool.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid`, runID,
-	))
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin verify budget tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	run, root, err := s.lockRunAndRootTx(ctx, tx, runID)
 	if err != nil {
 		return nil, err
+	}
+	if run.Status == StatusCanceled || root.Status == StatusCanceled {
+		return nil, ErrRunCanceled
 	}
 	if run.Status != StatusRunning {
 		return nil, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
@@ -376,17 +412,18 @@ func (s *Store) VerifyLeaseAndBudget(ctx context.Context, runID, workerID string
 	if workerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != workerID) {
 		return nil, ErrLeaseLost
 	}
-	if seq > run.MaxSteps {
-		return nil, fmt.Errorf("%w: seq=%d max=%d", ErrMaxStepsExceeded, seq, run.MaxSteps)
-	}
-	if run.BudgetUSDUsed >= run.BudgetUSDLimit {
-		return nil, fmt.Errorf("%w: used=%.6f limit=%.6f", ErrBudgetExceeded, run.BudgetUSDUsed, run.BudgetUSDLimit)
+
+	if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, seq, 0, false); breakerErr != nil {
+		if cErr := tx.Commit(ctx); cErr != nil {
+			return nil, fmt.Errorf("commit budget circuit breaker: %w", cErr)
+		}
+		return nil, breakerErr
 	}
 	return run, nil
 }
 
-// AppendEvent durably appends an event to run_events with idempotent deduplication.
-// If an event already exists at (run_id, seq) with matching type & step_name, returns deduplicated=true.
+// AppendEvent durably appends an event to run_events with idempotent deduplication
+// and shared root_run_id budget/step circuit breaking.
 func (s *Store) AppendEvent(ctx context.Context, params AppendEventParams) (*RunEvent, bool, error) {
 	if params.Seq <= 0 {
 		return nil, false, fmt.Errorf("seq must be > 0")
@@ -405,12 +442,12 @@ func (s *Store) AppendEvent(ctx context.Context, params AppendEventParams) (*Run
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`,
-		params.RunID,
-	))
+	run, root, err := s.lockRunAndRootTx(ctx, tx, params.RunID)
 	if err != nil {
 		return nil, false, err
+	}
+	if run.Status == StatusCanceled || root.Status == StatusCanceled {
+		return nil, false, ErrRunCanceled
 	}
 
 	// Check for an existing event at (run_id, seq) first for idempotent replay / retry.
@@ -437,12 +474,12 @@ WHERE run_id = $1::uuid AND seq = $2`,
 	if params.WorkerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != params.WorkerID) {
 		return nil, false, ErrLeaseLost
 	}
-	if params.Seq > run.MaxSteps {
-		return nil, false, fmt.Errorf("%w: seq=%d max=%d", ErrMaxStepsExceeded, params.Seq, run.MaxSteps)
-	}
-	if run.BudgetUSDUsed+params.CostUSD > run.BudgetUSDLimit+1e-9 {
-		return nil, false, fmt.Errorf("%w: used=%.6f + cost=%.6f > limit=%.6f",
-			ErrBudgetExceeded, run.BudgetUSDUsed, params.CostUSD, run.BudgetUSDLimit)
+
+	if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, params.Seq, params.CostUSD, false); breakerErr != nil {
+		if cErr := tx.Commit(ctx); cErr != nil {
+			return nil, false, fmt.Errorf("commit budget circuit breaker: %w", cErr)
+		}
+		return nil, false, breakerErr
 	}
 
 	var idemArg any
@@ -542,6 +579,12 @@ RETURNING `+agentRunSelectCols,
 		return nil, fmt.Errorf("update completed run: %w", err)
 	}
 
+	if updated.ParentRunID != nil {
+		if err := s.notifyParentChildTerminalTx(ctx, tx, *updated.ParentRunID, updated.RunID, StatusCompleted, output, ""); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit complete run: %w", err)
 	}
@@ -597,6 +640,12 @@ RETURNING `+agentRunSelectCols,
 	))
 	if err != nil {
 		return nil, fmt.Errorf("update failed run: %w", err)
+	}
+
+	if updated.ParentRunID != nil {
+		if err := s.notifyParentChildTerminalTx(ctx, tx, *updated.ParentRunID, updated.RunID, StatusFailed, nil, errorMessage); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

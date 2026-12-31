@@ -146,6 +146,12 @@ func agentRunToProto(r *store.AgentRun) *duragentv1.AgentRun {
 	if r.LeaseExpiresAt != nil {
 		pb.LeaseExpiresAt = timestamppb.New(*r.LeaseExpiresAt)
 	}
+	if r.OverrideModel != nil {
+		pb.OverrideModel = *r.OverrideModel
+	}
+	if r.OverridePrompt != nil {
+		pb.OverridePrompt = *r.OverridePrompt
+	}
 	return pb
 }
 

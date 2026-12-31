@@ -50,6 +50,7 @@ var (
 	ErrBudgetExceeded   = errors.New("run budget limit exceeded")
 	ErrMaxStepsExceeded = errors.New("run max steps exceeded")
 	ErrInvalidState     = errors.New("invalid run state transition")
+	ErrRunCanceled      = errors.New("run has been canceled")
 )
 
 type AgentRun struct {
@@ -75,6 +76,8 @@ type AgentRun struct {
 	LeaseExpiresAt  *time.Time
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	OverrideModel   *string
+	OverridePrompt  *string
 }
 
 type RunEvent struct {
@@ -144,6 +147,8 @@ type ToolOutbox struct {
 	LastError       *string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	OverrideModel   *string
+	OverridePrompt  *string
 }
 
 type BeginToolOutboxParams struct {
@@ -167,4 +172,22 @@ type CommitToolOutboxParams struct {
 	ErrorMessage    string
 	Compensated     bool
 	LatencyMS       int32
+}
+
+type ForkRunParams struct {
+	SourceRunID           string
+	FromSeq               int32
+	OverrideModel         string
+	OverridePrompt        string
+	OverrideInputPayload  json.RawMessage
+	OverrideEventPayloads map[int32]json.RawMessage
+}
+
+type SpawnChildParams struct {
+	ParentRunID     string
+	WorkerID        string
+	Seq             int32
+	ChildAgentType  string
+	WorkflowVersion string
+	InputPayload    json.RawMessage
 }

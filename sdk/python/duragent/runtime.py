@@ -13,7 +13,13 @@ from typing import Any
 
 from duragent.client import KernelClient
 from duragent.context import AgentContext
-from duragent.exceptions import DuragentError, SuspendSignal
+from duragent.exceptions import (
+    BudgetExceededError,
+    DuragentError,
+    RunCanceledError,
+    SuspendSignal,
+    VersionMismatchError,
+)
 
 AgentFunc = Callable[..., Awaitable[Any]]
 ToolFunc = Callable[[dict[str, Any]], Any]
@@ -74,6 +80,10 @@ class Runtime:
     def registered_agent_types(self) -> list[str]:
         return sorted({a.name for a in self._agents.values()})
 
+    @property
+    def registered_agent_versions(self) -> list[str]:
+        return sorted({f"{a.name}@{a.version}" for a in self._agents.values()})
+
     async def submit(
         self,
         agent_type: str,
@@ -111,19 +121,55 @@ class Runtime:
             payload=payload,
         )
 
+    async def fork_run(
+        self,
+        source_run_id: str,
+        *,
+        from_seq: int,
+        override_model: str = "",
+        override_prompt: str = "",
+        override_input: dict[str, Any] | None = None,
+        override_event_payloads: dict[int, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create a Copy-on-Write time-travel fork from source_run_id at from_seq."""
+        resp = await self.client.fork_run(
+            source_run_id=source_run_id,
+            from_seq=from_seq,
+            override_model=override_model,
+            override_prompt=override_prompt,
+            override_input=override_input,
+            override_event_payloads=override_event_payloads,
+        )
+        return resp["run"]
+
+    async def cancel_run(
+        self,
+        run_id: str,
+        *,
+        cascade: bool = True,
+        reason: str = "",
+    ) -> int:
+        """Cancel a run (and optionally its entire child subtree)."""
+        resp = await self.client.cancel_run(run_id=run_id, cascade=cascade, reason=reason)
+        return int(resp.get("canceledCount", 0))
+
     async def run_once(
         self,
         *,
         worker_id: str | None = None,
         lease_seconds: int = 30,
     ) -> bool:
-        """Poll a single task from the kernel and execute it with deterministic replay."""
+        """Poll a single version-pinned task from the kernel and execute it with deterministic replay."""
         wid = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
-        poll = await self.client.poll_task(
-            worker_id=wid,
-            agent_types=self.registered_agent_types,
-            lease_seconds=lease_seconds,
-        )
+        poll_kwargs: dict[str, Any] = {
+            "worker_id": wid,
+            "agent_types": self.registered_agent_types,
+            "lease_seconds": lease_seconds,
+        }
+        sig = inspect.signature(self.client.poll_task)
+        if "agent_versions" in sig.parameters:
+            poll_kwargs["agent_versions"] = self.registered_agent_versions
+        poll = await self.client.poll_task(**poll_kwargs)
         if not poll.get("hasTask"):
             return False
 
@@ -173,10 +219,15 @@ class Runtime:
 
         registered = self.get_agent(agent_type, version)
         if registered is None:
+            available = [a.version for a in self._agents.values() if a.name == agent_type]
+            if available:
+                err_msg = f"{VersionMismatchError.__name__}: run pinned to {agent_type}@{version}, worker only has {available}"
+            else:
+                err_msg = f"No registered agent for {agent_type}@{version}"
             await self.client.fail_run(
                 run_id=run_id,
                 worker_id=worker_id,
-                error_message=f"No registered agent for {agent_type}@{version}",
+                error_message=err_msg,
             )
             return
 
@@ -202,6 +253,9 @@ class Runtime:
             await self.client.complete_run(run_id=run_id, worker_id=worker_id, output=output)
         except SuspendSignal:
             # Kernel already transitioned the run to SUSPENDED; release coroutine cleanly.
+            return
+        except (BudgetExceededError, RunCanceledError):
+            # Kernel circuit breaker or CancelRun already transitioned the run tree to CANCELED.
             return
         except Exception as exc:  # noqa: BLE001
             with contextlib.suppress(DuragentError):
