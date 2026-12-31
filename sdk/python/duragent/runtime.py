@@ -1,4 +1,4 @@
-"""Runtime registry, task poller, lease heartbeats, and deterministic worker execution."""
+"""Runtime registry, task poller, lease-aborting heartbeats, and deterministic worker execution."""
 
 from __future__ import annotations
 
@@ -6,23 +6,28 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+
+import httpx
 
 from duragent.client import KernelClient
 from duragent.context import AgentContext
 from duragent.exceptions import (
     BudgetExceededError,
     DuragentError,
+    LeaseLostError,
     RunCanceledError,
     SuspendSignal,
-    VersionMismatchError,
+    TransientKernelError,
 )
 
+logger = logging.getLogger("duragent")
 AgentFunc = Callable[..., Awaitable[Any]]
-ToolFunc = Callable[[dict[str, Any]], Any]
+ToolFunc = Callable[..., Any]
 
 
 @dataclass(frozen=True)
@@ -40,9 +45,14 @@ class Runtime:
         kernel_url: str = "http://localhost:8080",
         *,
         client: KernelClient | Any | None = None,
+        api_token: str | None = None,
     ) -> None:
         self.kernel_url = kernel_url.rstrip("/")
-        self.client = client if client is not None else KernelClient(base_url=self.kernel_url)
+        self.client = (
+            client
+            if client is not None
+            else KernelClient(base_url=self.kernel_url, api_token=api_token)
+        )
         self._agents: dict[tuple[str, str], RegisteredAgent] = {}
         self._tools: dict[str, ToolFunc] = {}
 
@@ -160,6 +170,10 @@ class Runtime:
         lease_seconds: int = 30,
     ) -> bool:
         """Poll a single version-pinned task from the kernel and execute it with deterministic replay."""
+        # Guard: an empty worker must NEVER poll and fail unrelated tasks in the global queue!
+        if not self._agents:
+            return False
+
         wid = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
         poll_kwargs: dict[str, Any] = {
             "worker_id": wid,
@@ -175,7 +189,9 @@ class Runtime:
 
         run = poll["run"]
         events = poll.get("events", [])
-        await self._execute_claimed_task(run=run, events=events, worker_id=wid, lease_seconds=lease_seconds)
+        await self._execute_claimed_task(
+            run=run, events=events, worker_id=wid, lease_seconds=lease_seconds
+        )
         return True
 
     async def serve(
@@ -199,7 +215,8 @@ class Runtime:
                         pass
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("worker %s poll/exec error (will retry): %s", wid, exc)
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=poll_interval)
                 except TimeoutError:
@@ -219,15 +236,14 @@ class Runtime:
 
         registered = self.get_agent(agent_type, version)
         if registered is None:
-            available = [a.version for a in self._agents.values() if a.name == agent_type]
-            if available:
-                err_msg = f"{VersionMismatchError.__name__}: run pinned to {agent_type}@{version}, worker only has {available}"
-            else:
-                err_msg = f"No registered agent for {agent_type}@{version}"
-            await self.client.fail_run(
-                run_id=run_id,
-                worker_id=worker_id,
-                error_message=err_msg,
+            # Never permanently FAIL a run due to worker registration/version mismatch;
+            # abandon the lease so a compatible worker safely reclaims it!
+            logger.warning(
+                "worker %s has no handler for %s@%s (run=%s); abandoning lease for compatible worker",
+                worker_id,
+                agent_type,
+                version,
+                run_id,
             )
             return
 
@@ -244,18 +260,43 @@ class Runtime:
             history=events,
         )
 
+        lease_lost = asyncio.Event()
         hb_stop = asyncio.Event()
+        agent_task = asyncio.create_task(self._invoke_handler(registered.handler, ctx, input_data))
         hb_task = asyncio.create_task(
-            self._heartbeat_loop(run_id=run_id, worker_id=worker_id, lease_seconds=lease_seconds, stop=hb_stop)
+            self._heartbeat_loop(
+                run_id=run_id,
+                worker_id=worker_id,
+                lease_seconds=lease_seconds,
+                stop=hb_stop,
+                agent_task=agent_task,
+                lease_lost=lease_lost,
+            )
         )
         try:
-            output = await self._invoke_handler(registered.handler, ctx, input_data)
-            await self.client.complete_run(run_id=run_id, worker_id=worker_id, output=output)
+            output = await agent_task
+            if not lease_lost.is_set():
+                await self.client.complete_run(run_id=run_id, worker_id=worker_id, output=output)
+        except asyncio.CancelledError:
+            if lease_lost.is_set():
+                logger.warning("worker %s aborted run %s after losing lease", worker_id, run_id)
+                return
+            raise
         except SuspendSignal:
             # Kernel already transitioned the run to SUSPENDED; release coroutine cleanly.
             return
         except (BudgetExceededError, RunCanceledError):
             # Kernel circuit breaker or CancelRun already transitioned the run tree to CANCELED.
+            return
+        except (TransientKernelError, LeaseLostError, httpx.HTTPError) as exc:
+            # Transient infrastructure or lease error: do NOT permanently FAIL the run;
+            # let the kernel lease reclaimer safely schedule a retry on a healthy worker!
+            logger.warning(
+                "transient/lease error on run %s (worker=%s), deferring to lease reclaimer: %s",
+                run_id,
+                worker_id,
+                exc,
+            )
             return
         except Exception as exc:  # noqa: BLE001
             with contextlib.suppress(DuragentError):
@@ -277,19 +318,28 @@ class Runtime:
         worker_id: str,
         lease_seconds: int,
         stop: asyncio.Event,
+        agent_task: asyncio.Task[Any],
+        lease_lost: asyncio.Event,
     ) -> None:
-        interval = max(0.5, lease_seconds / 3.0)
+        interval = max(0.25, lease_seconds / 3.0)
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval)
                 return
             except TimeoutError:
-                with contextlib.suppress(Exception):
-                    await self.client.heartbeat_task(
+                try:
+                    resp = await self.client.heartbeat_task(
                         run_id=run_id,
                         worker_id=worker_id,
                         lease_seconds=lease_seconds,
                     )
+                    if not resp.get("leaseValid", False):
+                        lease_lost.set()
+                        if not agent_task.done():
+                            agent_task.cancel()
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("heartbeat transient error for run %s: %s", run_id, exc)
 
     @staticmethod
     async def _invoke_handler(handler: AgentFunc, ctx: AgentContext, input_data: Any) -> Any:
@@ -298,11 +348,13 @@ class Runtime:
         if len(params) <= 1:
             return await handler(ctx)
         if isinstance(input_data, dict):
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-            if has_var_kw:
-                return await handler(ctx, **input_data)
-            accepted = {p.name for p in params[1:]}
-            if accepted and set(input_data.keys()).issubset(accepted):
+            # Only unpack **input_data when it cleanly satisfies the handler's signature!
+            # Prevents `async def agent(ctx, payload: dict)` with `{}` from crashing with TypeError.
+            try:
+                sig.bind(ctx, **input_data)
+            except TypeError:
+                pass
+            else:
                 return await handler(ctx, **input_data)
         return await handler(ctx, input_data)
 

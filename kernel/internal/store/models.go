@@ -45,6 +45,7 @@ const (
 
 var (
 	ErrNotFound         = errors.New("resource not found")
+	ErrInvalidInput     = errors.New("invalid input")
 	ErrLeaseLost        = errors.New("worker lease is no longer valid")
 	ErrNonDeterminism   = errors.New("non-deterministic event conflict at sequence")
 	ErrBudgetExceeded   = errors.New("run budget limit exceeded")
@@ -54,30 +55,31 @@ var (
 )
 
 type AgentRun struct {
-	RunID           string
-	ParentRunID     *string
-	RootRunID       string
-	ForkedFromRun   *string
-	ForkedFromSeq   *int32
-	AgentType       string
-	WorkflowVersion string
-	Status          string
-	Priority        int32
-	InputPayload    json.RawMessage
-	OutputPayload   json.RawMessage
-	ErrorMessage    *string
-	CurrentSeq      int32
-	MaxSteps        int32
-	BudgetUSDLimit  float64
-	BudgetUSDUsed   float64
-	WaitingSignal   *string
-	WakeAt          *time.Time
-	LeaseOwner      *string
-	LeaseExpiresAt  *time.Time
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-	OverrideModel   *string
-	OverridePrompt  *string
+	RunID              string
+	ParentRunID        *string
+	RootRunID          string
+	ForkedFromRun      *string
+	ForkedFromSeq      *int32
+	AgentType          string
+	WorkflowVersion    string
+	Status             string
+	Priority           int32
+	InputPayload       json.RawMessage
+	OutputPayload      json.RawMessage
+	ErrorMessage       *string
+	CurrentSeq         int32
+	MaxSteps           int32
+	BudgetUSDLimit     float64
+	BudgetUSDUsed      float64
+	InheritedBudgetUSD float64
+	WaitingSignal      *string
+	WakeAt             *time.Time
+	LeaseOwner         *string
+	LeaseExpiresAt     *time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	OverrideModel      *string
+	OverridePrompt     *string
 }
 
 type RunEvent struct {
@@ -112,17 +114,18 @@ type ListRunsFilter struct {
 }
 
 type AppendEventParams struct {
-	RunID            string
-	WorkerID         string
-	Seq              int32
-	EventType        string
-	StepName         string
-	IdempotencyKey   string
-	Payload          json.RawMessage
-	CostUSD          float64
-	PromptTokens     int32
-	CompletionTokens int32
-	LatencyMS        int32
+	RunID                  string
+	WorkerID               string
+	Seq                    int32
+	EventType              string
+	StepName               string
+	IdempotencyKey         string
+	Payload                json.RawMessage
+	CostUSD                float64
+	PromptTokens           int32
+	CompletionTokens       int32
+	LatencyMS              int32
+	RecordBeforeCircuitBrk bool // For already-incurred external LLM spend: commit real cost/event before tripping breaker
 }
 
 type RunSignal struct {
@@ -147,8 +150,6 @@ type ToolOutbox struct {
 	LastError       *string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
-	OverrideModel   *string
-	OverridePrompt  *string
 }
 
 type BeginToolOutboxParams struct {

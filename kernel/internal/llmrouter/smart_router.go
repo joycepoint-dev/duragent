@@ -46,12 +46,13 @@ type SmartRouterConfig struct {
 	FallbackModels  map[string]string // e.g. {"gpt-4o": "gpt-4o-mini"}
 	MaxRetries      int
 	BaseBackoff     time.Duration
+	MaxBackoff      time.Duration
 	DefaultCooldown time.Duration
 }
 
 // SmartRouter implements LLM-aware scheduling:
 //   - Highest Random Weight (HRW) rendezvous hashing on PrefixHash for KV-Cache affinity
-//   - Adaptive 429 exponential backoff with per-backend cooldown tracking
+//   - Per-(backend, model) adaptive 429 cooldown and exponential backoff retries
 //   - Automatic model degradation/fallback when primary model backends are exhausted
 type SmartRouter struct {
 	cfg      SmartRouterConfig
@@ -76,6 +77,9 @@ func NewSmartRouter(backends []Backend, cfg SmartRouterConfig) *SmartRouter {
 	if cfg.BaseBackoff <= 0 {
 		cfg.BaseBackoff = 25 * time.Millisecond
 	}
+	if cfg.MaxBackoff <= 0 {
+		cfg.MaxBackoff = 5 * time.Second
+	}
 	if cfg.DefaultCooldown <= 0 {
 		cfg.DefaultCooldown = 500 * time.Millisecond
 	}
@@ -95,7 +99,7 @@ func NewSmartRouter(backends []Backend, cfg SmartRouterConfig) *SmartRouter {
 	}
 }
 
-// Stats returns cumulative routing metrics.
+// RouterStats returns cumulative routing metrics.
 type RouterStats struct {
 	TotalRequests int64
 	CacheHits     int64
@@ -118,7 +122,12 @@ func (r *SmartRouter) Stats() RouterStats {
 	}
 }
 
-// Invoke routes the request using prefix affinity, adaptive 429 backoff, and model fallback.
+func cooldownKey(backendID, model string) string {
+	return backendID + "|" + model
+}
+
+// Invoke routes the request using prefix affinity, per-(backend, model) adaptive 429 retries,
+// and automatic model fallback when primary backends remain rate-limited.
 func (r *SmartRouter) Invoke(ctx context.Context, req InvokeRequest) (*InvokeResponse, error) {
 	r.totalRequests.Add(1)
 
@@ -147,12 +156,17 @@ func (r *SmartRouter) Invoke(ctx context.Context, req InvokeRequest) (*InvokeRes
 
 		for attempt := 0; attempt <= r.cfg.MaxRetries; attempt++ {
 			var rateLimited bool
-			var minRetryAfter time.Duration
+			var shortestRemainingCooldown time.Duration
+			triedAny := false
 
 			for _, backend := range candidates {
-				if r.isCoolingDown(backend.ID) {
+				if rem := r.remainingCooldown(backend.ID, model); rem > 0 {
+					if shortestRemainingCooldown == 0 || rem < shortestRemainingCooldown {
+						shortestRemainingCooldown = rem
+					}
 					continue
 				}
+				triedAny = true
 				resp, err := backend.Provider.Invoke(ctx, subReq)
 				if err == nil {
 					resp.BackendID = backend.ID
@@ -175,20 +189,30 @@ func (r *SmartRouter) Invoke(ctx context.Context, req InvokeRequest) (*InvokeRes
 					if cooldown <= 0 {
 						cooldown = r.cfg.DefaultCooldown
 					}
-					r.setCooldown(backend.ID, cooldown)
-					if minRetryAfter == 0 || cooldown < minRetryAfter {
-						minRetryAfter = cooldown
+					r.setCooldown(backend.ID, model, cooldown)
+					if shortestRemainingCooldown == 0 || cooldown < shortestRemainingCooldown {
+						shortestRemainingCooldown = cooldown
 					}
 				}
 			}
 
-			if !rateLimited || attempt == r.cfg.MaxRetries {
+			if attempt == r.cfg.MaxRetries {
+				break
+			}
+			// If neither a fresh 429 occurred nor all candidates were cooling down, don't retry blindly.
+			if !rateLimited && triedAny {
 				break
 			}
 
+			// Wait at least max(expBackoff, shortestRemainingCooldown) so at least one candidate
+			// exits cooldown before the next retry attempt!
 			wait := r.cfg.BaseBackoff * time.Duration(1<<attempt)
-			if minRetryAfter > 0 && minRetryAfter < wait {
-				wait = minRetryAfter
+			if shortestRemainingCooldown > wait {
+				wait = shortestRemainingCooldown
+			}
+			if wait > r.cfg.MaxBackoff {
+				// Cooldown exceeds max retry budget for this model -> move to fallback model immediately.
+				break
 			}
 			select {
 			case <-ctx.Done():
@@ -204,16 +228,23 @@ func (r *SmartRouter) Invoke(ctx context.Context, req InvokeRequest) (*InvokeRes
 	return nil, fmt.Errorf("no healthy LLM backend available for model %q", req.Model)
 }
 
-func (r *SmartRouter) isCoolingDown(backendID string) bool {
+func (r *SmartRouter) remainingCooldown(backendID, model string) time.Duration {
 	r.mu.RLock()
-	until, ok := r.cooldownUntil[backendID]
+	until, ok := r.cooldownUntil[cooldownKey(backendID, model)]
 	r.mu.RUnlock()
-	return ok && time.Now().Before(until)
+	if !ok {
+		return 0
+	}
+	rem := time.Until(until)
+	if rem < 0 {
+		return 0
+	}
+	return rem
 }
 
-func (r *SmartRouter) setCooldown(backendID string, d time.Duration) {
+func (r *SmartRouter) setCooldown(backendID, model string, d time.Duration) {
 	r.mu.Lock()
-	r.cooldownUntil[backendID] = time.Now().Add(d)
+	r.cooldownUntil[cooldownKey(backendID, model)] = time.Now().Add(d)
 	r.mu.Unlock()
 }
 
@@ -326,7 +357,7 @@ func (p *KVCacheSimProvider) Invoke(ctx context.Context, req InvokeRequest) (*In
 		ContentJSON:      fmt.Sprintf(`{"text":"replica %s ok","cache_hit":%t}`, p.id, hit),
 		PromptTokens:     32,
 		CompletionTokens: 16,
-		CostUSD:          0.000014,
+		CostUSD:          CalculateCostUSD(req.Model, 32, 16),
 		LatencyMS:        int32(max(1, delay.Milliseconds())),
 		Provider:         "kv-sim",
 		BackendID:        p.id,

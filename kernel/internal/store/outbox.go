@@ -41,14 +41,17 @@ const outboxSelectCols = `
 	last_error, created_at, updated_at`
 
 // BeginToolOutbox executes Phase 1 of the two-phase commit outbox protocol:
-// INTENT -> EXECUTING, returning alreadyCommitted=true with the cached response
-// if this deterministic idempotency_key was already committed.
+// INTENT -> EXECUTING, enforcing top-down ancestor locking, lease ownership BEFORE
+// deduplication, shared root_run_id tree budget limits, and cross-run outbox ownership.
 func (s *Store) BeginToolOutbox(ctx context.Context, params BeginToolOutboxParams) (*ToolOutbox, *RunEvent, bool, error) {
+	if err := validateUUID(params.RunID, "run_id"); err != nil {
+		return nil, nil, false, err
+	}
 	if params.Seq <= 0 {
-		return nil, nil, false, fmt.Errorf("seq must be > 0")
+		return nil, nil, false, fmt.Errorf("%w: seq must be > 0", ErrInvalidInput)
 	}
 	if strings.TrimSpace(params.ToolName) == "" {
-		return nil, nil, false, fmt.Errorf("tool_name is required")
+		return nil, nil, false, fmt.Errorf("%w: tool_name is required", ErrInvalidInput)
 	}
 	purity := params.Purity
 	if purity == "" {
@@ -59,7 +62,7 @@ func (s *Store) BeginToolOutbox(ctx context.Context, params BeginToolOutboxParam
 		reqPayload = json.RawMessage(`{}`)
 	}
 	if !json.Valid(reqPayload) {
-		return nil, nil, false, fmt.Errorf("request_payload must be valid JSON")
+		return nil, nil, false, fmt.Errorf("%w: request_payload must be valid JSON", ErrInvalidInput)
 	}
 	idemKey := params.IdempotencyKey
 	if idemKey == "" {
@@ -72,12 +75,12 @@ func (s *Store) BeginToolOutbox(ctx context.Context, params BeginToolOutboxParam
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`,
-		params.RunID,
-	))
+	run, root, err := s.lockRunHierarchyTx(ctx, tx, params.RunID)
 	if err != nil {
 		return nil, nil, false, err
+	}
+	if run.Status == StatusCanceled || root.Status == StatusCanceled {
+		return nil, nil, false, ErrRunCanceled
 	}
 	if run.Status != StatusRunning {
 		return nil, nil, false, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
@@ -85,11 +88,8 @@ func (s *Store) BeginToolOutbox(ctx context.Context, params BeginToolOutboxParam
 	if params.WorkerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != params.WorkerID) {
 		return nil, nil, false, ErrLeaseLost
 	}
-	if params.Seq > run.MaxSteps {
-		return nil, nil, false, fmt.Errorf("%w: seq=%d max=%d", ErrMaxStepsExceeded, params.Seq, run.MaxSteps)
-	}
 
-	// Check if run_events already committed this seq.
+	// Lease verified; check if run_events already committed this seq.
 	existingEv, err := scanRunEvent(tx.QueryRow(ctx, `
 SELECT run_id::text, seq, event_type, step_name, idempotency_key,
        payload, cost_usd::float8, prompt_tokens, completion_tokens, latency_ms, created_at
@@ -102,7 +102,7 @@ WHERE run_id = $1::uuid AND seq = $2`, params.RunID, params.Seq))
 		}
 		ob, _ := scanToolOutbox(tx.QueryRow(ctx,
 			`SELECT `+outboxSelectCols+` FROM tool_outbox WHERE idempotency_key = $1`, idemKey))
-		if ob == nil {
+		if ob == nil || ob.RunID != params.RunID || ob.Seq != params.Seq {
 			ob = &ToolOutbox{
 				IdempotencyKey:  idemKey,
 				RunID:           params.RunID,
@@ -118,12 +118,26 @@ WHERE run_id = $1::uuid AND seq = $2`, params.RunID, params.Seq))
 		return nil, nil, false, fmt.Errorf("check run_events before outbox: %w", err)
 	}
 
-	// Check existing tool_outbox entry.
+	// Check existing tool_outbox entry and strictly verify (run_id, seq) ownership!
 	existingOB, err := scanToolOutbox(tx.QueryRow(ctx,
 		`SELECT `+outboxSelectCols+` FROM tool_outbox WHERE idempotency_key = $1 FOR UPDATE`, idemKey))
 	if err == nil {
+		if existingOB.RunID != params.RunID || existingOB.Seq != params.Seq {
+			return nil, nil, false, fmt.Errorf("%w: idempotency_key %q belongs to another run/seq", ErrInvalidInput, idemKey)
+		}
 		if existingOB.Status == OutboxCommitted {
-			return existingOB, nil, true, nil
+			ev, _ := scanRunEvent(tx.QueryRow(ctx, `
+SELECT run_id::text, seq, event_type, step_name, idempotency_key,
+       payload, cost_usd::float8, prompt_tokens, completion_tokens, latency_ms, created_at
+FROM run_events
+WHERE run_id = $1::uuid AND seq = $2`, params.RunID, params.Seq))
+			return existingOB, ev, true, nil
+		}
+		if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, params.Seq, 0, false); breakerErr != nil {
+			if cErr := tx.Commit(ctx); cErr != nil {
+				return nil, nil, false, fmt.Errorf("commit outbox budget breaker: %w", cErr)
+			}
+			return nil, nil, false, breakerErr
 		}
 		updatedOB, err := scanToolOutbox(tx.QueryRow(ctx, `
 UPDATE tool_outbox
@@ -141,6 +155,14 @@ RETURNING `+outboxSelectCols, idemKey, OutboxExecuting))
 		return updatedOB, nil, false, nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, nil, false, fmt.Errorf("query existing outbox: %w", err)
+	}
+
+	// Shared root_run_id tree budget & step circuit breaker before starting new outbox work.
+	if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, params.Seq, 0, false); breakerErr != nil {
+		if cErr := tx.Commit(ctx); cErr != nil {
+			return nil, nil, false, fmt.Errorf("commit outbox budget breaker: %w", cErr)
+		}
+		return nil, nil, false, breakerErr
 	}
 
 	// Record INTENT first, then transition INTENT -> EXECUTING atomically.
@@ -169,9 +191,11 @@ RETURNING `+outboxSelectCols, idemKey, OutboxExecuting))
 }
 
 // CommitToolOutbox executes Phase 2 of the 2PC outbox protocol:
-// On success: atomically marks tool_outbox COMMITTED and appends TOOL_COMPLETED to run_events.
-// On failure: marks tool_outbox FAILED (or COMPENSATED if compensation ran).
+// Validates top-down lock, lease ownership BEFORE dedup, and strict (run_id, seq) outbox ownership.
 func (s *Store) CommitToolOutbox(ctx context.Context, params CommitToolOutboxParams) (*ToolOutbox, *RunEvent, bool, error) {
+	if err := validateUUID(params.RunID, "run_id"); err != nil {
+		return nil, nil, false, err
+	}
 	idemKey := params.IdempotencyKey
 	if idemKey == "" {
 		idemKey = hashKey(fmt.Sprintf("%s:%d:tool:%s", params.RunID, params.Seq, params.ToolName))
@@ -183,18 +207,28 @@ func (s *Store) CommitToolOutbox(ctx context.Context, params CommitToolOutboxPar
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`,
-		params.RunID,
-	))
+	run, root, err := s.lockRunHierarchyTx(ctx, tx, params.RunID)
 	if err != nil {
 		return nil, nil, false, err
+	}
+	if run.Status == StatusCanceled || root.Status == StatusCanceled {
+		return nil, nil, false, ErrRunCanceled
+	}
+	if run.Status != StatusRunning {
+		return nil, nil, false, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
+	}
+	if params.WorkerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != params.WorkerID) {
+		return nil, nil, false, ErrLeaseLost
 	}
 
 	ob, err := scanToolOutbox(tx.QueryRow(ctx,
 		`SELECT `+outboxSelectCols+` FROM tool_outbox WHERE idempotency_key = $1 FOR UPDATE`, idemKey))
 	if err != nil {
 		return nil, nil, false, err
+	}
+	if ob.RunID != params.RunID || ob.Seq != params.Seq {
+		return nil, nil, false, fmt.Errorf("%w: idempotency_key %q does not belong to run=%s seq=%d",
+			ErrInvalidInput, idemKey, params.RunID, params.Seq)
 	}
 
 	if ob.Status == OutboxCommitted {
@@ -206,13 +240,6 @@ FROM run_events WHERE run_id = $1::uuid AND seq = $2`, params.RunID, params.Seq)
 			return nil, nil, false, evErr
 		}
 		return ob, ev, true, nil
-	}
-
-	if run.Status != StatusRunning {
-		return nil, nil, false, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
-	}
-	if params.WorkerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != params.WorkerID) {
-		return nil, nil, false, ErrLeaseLost
 	}
 
 	if !params.Success {
@@ -236,10 +263,10 @@ RETURNING `+outboxSelectCols, idemKey, finalStatus, params.ErrorMessage))
 
 	respPayload := params.ResponsePayload
 	if len(respPayload) == 0 {
-		respPayload = json.RawMessage(`{}`)
+		respPayload = json.RawMessage(`null`)
 	}
 	if !json.Valid(respPayload) {
-		return nil, nil, false, fmt.Errorf("response_payload must be valid JSON")
+		return nil, nil, false, fmt.Errorf("%w: response_payload must be valid JSON", ErrInvalidInput)
 	}
 
 	updatedOB, err := scanToolOutbox(tx.QueryRow(ctx, `

@@ -75,8 +75,10 @@ WHERE status = 'SUSPENDED' AND waiting_signal IS NOT NULL AND waiting_signal NOT
 
 // ListPendingApprovals returns SUSPENDED runs waiting on external/human signals (excluding internal child waits).
 func (s *Store) ListPendingApprovals(ctx context.Context, limit int32) ([]AgentRun, error) {
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
+	} else if limit > 200 {
+		limit = 200
 	}
 	rows, err := s.pool.Query(ctx, `
 SELECT `+agentRunSelectCols+`
@@ -91,7 +93,7 @@ LIMIT $1`, limit)
 	}
 	defer rows.Close()
 
-	var runs []AgentRun
+	runs := make([]AgentRun, 0)
 	for rows.Next() {
 		r, err := scanAgentRun(rows)
 		if err != nil {

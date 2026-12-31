@@ -10,9 +10,13 @@ import (
 
 // ForkRun creates a Copy-on-Write branch of sourceRunID copying non-terminal WAL events
 // in [1..fromSeq] inside a single ACID transaction, leaving sourceRunID completely immutable.
+// Copied prefix spend is tracked in inherited_budget_usd so global spend stats are not double-counted.
 func (s *Store) ForkRun(ctx context.Context, params ForkRunParams) (*AgentRun, error) {
+	if err := validateUUID(params.SourceRunID, "source_run_id"); err != nil {
+		return nil, err
+	}
 	if params.FromSeq < 0 {
-		return nil, fmt.Errorf("from_seq must be >= 0")
+		return nil, fmt.Errorf("%w: from_seq must be >= 0", ErrInvalidInput)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -28,14 +32,28 @@ func (s *Store) ForkRun(ctx context.Context, params ForkRunParams) (*AgentRun, e
 	if err != nil {
 		return nil, err
 	}
-	if params.FromSeq > source.CurrentSeq {
-		return nil, fmt.Errorf("from_seq=%d exceeds source current_seq=%d", params.FromSeq, source.CurrentSeq)
+
+	// Validate from_seq against the highest non-terminal event seq so terminal events
+	// (RUN_COMPLETED / RUN_FAILED / RUN_CANCELED) cannot be selected or overridden silently.
+	var maxNonTerminalSeq int32
+	if err := tx.QueryRow(ctx, `
+SELECT COALESCE(MAX(seq), 0)::int
+FROM run_events
+WHERE run_id = $1::uuid
+  AND event_type NOT IN ('RUN_COMPLETED', 'RUN_FAILED', 'RUN_CANCELED')`,
+		source.RunID,
+	).Scan(&maxNonTerminalSeq); err != nil {
+		return nil, fmt.Errorf("query max non-terminal seq: %w", err)
+	}
+	if params.FromSeq > maxNonTerminalSeq {
+		return nil, fmt.Errorf("%w: from_seq=%d exceeds max non-terminal seq=%d",
+			ErrInvalidInput, params.FromSeq, maxNonTerminalSeq)
 	}
 
 	inputPayload := source.InputPayload
 	if len(params.OverrideInputPayload) > 0 {
 		if !json.Valid(params.OverrideInputPayload) {
-			return nil, fmt.Errorf("override_input_json must be valid JSON")
+			return nil, fmt.Errorf("%w: override_input_json must be valid JSON", ErrInvalidInput)
 		}
 		inputPayload = params.OverrideInputPayload
 	}
@@ -103,12 +121,12 @@ ORDER BY seq ASC`, source.RunID, params.FromSeq)
 	}
 
 	var maxSeq int32
-	var totalCost float64
+	var inheritedCost float64
 	for _, ev := range prefix {
 		payload := ev.Payload
 		if overrideRaw, ok := params.OverrideEventPayloads[ev.Seq]; ok && len(overrideRaw) > 0 {
 			if !json.Valid(overrideRaw) {
-				return nil, fmt.Errorf("override payload at seq=%d must be valid JSON", ev.Seq)
+				return nil, fmt.Errorf("%w: override payload at seq=%d must be valid JSON", ErrInvalidInput, ev.Seq)
 			}
 			payload = normalizeEventOverride(ev.EventType, ev.StepName, ev.Payload, overrideRaw)
 		}
@@ -130,14 +148,14 @@ INSERT INTO run_events (
 		if ev.Seq > maxSeq {
 			maxSeq = ev.Seq
 		}
-		totalCost += ev.CostUSD
+		inheritedCost += ev.CostUSD
 	}
 
 	forkedRun, err = scanAgentRun(tx.QueryRow(ctx, `
 UPDATE agent_runs
-SET current_seq = $2, budget_usd_used = $3, updated_at = NOW()
+SET current_seq = $2, inherited_budget_usd = $3, updated_at = NOW()
 WHERE run_id = $1::uuid
-RETURNING `+agentRunSelectCols, newRunID, maxSeq, totalCost))
+RETURNING `+agentRunSelectCols, newRunID, maxSeq, inheritedCost))
 	if err != nil {
 		return nil, fmt.Errorf("update forked run seq/cost: %w", err)
 	}
@@ -148,8 +166,11 @@ RETURNING `+agentRunSelectCols, newRunID, maxSeq, totalCost))
 	return forkedRun, nil
 }
 
-// normalizeEventOverride allows callers to pass either a full event envelope
-// (with "output"/"content"/"payload") or a bare replacement value for that step.
+// normalizeEventOverride wraps bare replacement values inside the canonical event envelope.
+// A caller payload is only treated as a pre-wrapped full envelope when BOTH the event's
+// metadata discriminator ("tool"/"model"/"signal_name") AND value field ("output"/"content"/"payload")
+// are present, preventing user payloads like {"content": "hello"} or {"output": "ok", "code": 0}
+// from being misidentified as envelopes and unwrapped on replay.
 func normalizeEventOverride(eventType, stepName string, origPayload, overrideRaw json.RawMessage) json.RawMessage {
 	var ovMap map[string]json.RawMessage
 	isObj := json.Unmarshal(overrideRaw, &ovMap) == nil
@@ -157,8 +178,10 @@ func normalizeEventOverride(eventType, stepName string, origPayload, overrideRaw
 	switch eventType {
 	case EventToolCompleted:
 		if isObj {
-			if _, hasOut := ovMap["output"]; hasOut {
-				return overrideRaw
+			if _, hasTool := ovMap["tool"]; hasTool {
+				if _, hasOut := ovMap["output"]; hasOut {
+					return overrideRaw
+				}
 			}
 		}
 		merged := map[string]any{}
@@ -170,8 +193,10 @@ func normalizeEventOverride(eventType, stepName string, origPayload, overrideRaw
 		return out
 	case EventLLMCompleted:
 		if isObj {
-			if _, hasContent := ovMap["content"]; hasContent {
-				return overrideRaw
+			if _, hasModel := ovMap["model"]; hasModel {
+				if _, hasContent := ovMap["content"]; hasContent {
+					return overrideRaw
+				}
 			}
 		}
 		merged := map[string]any{}
@@ -183,8 +208,10 @@ func normalizeEventOverride(eventType, stepName string, origPayload, overrideRaw
 		return out
 	case EventSignalReceived:
 		if isObj {
-			if _, hasPayload := ovMap["payload"]; hasPayload {
-				return overrideRaw
+			if _, hasSigName := ovMap["signal_name"]; hasSigName {
+				if _, hasPayload := ovMap["payload"]; hasPayload {
+					return overrideRaw
+				}
 			}
 		}
 		merged := map[string]any{}

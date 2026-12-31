@@ -6,19 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-// DockerDriver runs untrusted scripts inside an ephemeral, capability-dropped Docker container
-// with --network=none, --read-only, --cap-drop=ALL, --pids-limit, CPU/Memory limits, and hard timeout.
+// Strict OCI image reference pattern: must start with alphanumeric (blocks CLI flag injection like "-v").
+var validDockerImageRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}$`)
+
+// DockerDriver runs untrusted scripts inside an ephemeral, non-root, capability-dropped
+// Docker container with --network=none, --read-only, --cap-drop=ALL, --user 65534:65534,
+// --pids-limit, CPU/Memory limits, bounded output capture, and forced cleanup on cancellation.
 type DockerDriver struct {
-	DefaultImage string
-	DockerBinary string
+	DefaultImage  string
+	DockerBinary  string
+	AllowedImages []string // Optional image allowlist; if non-empty, only listed images may run
 }
 
 // NewDockerDriver creates a restricted Docker container SandboxDriver.
@@ -36,14 +41,36 @@ func (d *DockerDriver) Name() string {
 	return "docker"
 }
 
+func (d *DockerDriver) validateImage(image string) error {
+	if !validDockerImageRe.MatchString(image) || strings.HasPrefix(image, "-") {
+		return fmt.Errorf("%w: invalid docker image %q", ErrInvalidRequest, image)
+	}
+	if len(d.AllowedImages) > 0 {
+		allowed := false
+		for _, a := range d.AllowedImages {
+			if a == image {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("%w: docker image %q is not in allowlist", ErrInvalidRequest, image)
+		}
+	}
+	return nil
+}
+
 // BuildArgs constructs the hardened `docker run` argument vector (exported for security unit tests).
 func (d *DockerDriver) BuildArgs(containerName string, req ExecRequest) ([]string, error) {
 	if len(req.Command) == 0 {
-		return nil, fmt.Errorf("command is required for docker sandbox")
+		return nil, fmt.Errorf("%w: command is required for docker sandbox", ErrInvalidRequest)
 	}
 	image := req.Image
 	if image == "" {
 		image = d.DefaultImage
+	}
+	if err := d.validateImage(image); err != nil {
+		return nil, err
 	}
 	memMB := req.MemoryMB
 	if memMB <= 0 {
@@ -58,6 +85,7 @@ func (d *DockerDriver) BuildArgs(containerName string, req ExecRequest) ([]strin
 		"run",
 		"--rm",
 		"--name", containerName,
+		"--user", "65534:65534",
 		"--read-only",
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
@@ -106,19 +134,23 @@ func (d *DockerDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResul
 	if len(req.Stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(req.Stdin)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := newLimitedBuffer(req.MaxOutputBytes)
+	stderr := newLimitedBuffer(req.MaxOutputBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	runErr := cmd.Run()
 	durationMS := max(1, time.Since(start).Milliseconds())
 
-	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		// Force-remove the container so timed-out processes never linger.
+	// Always force-remove the container on EITHER timeout OR parent context cancellation to prevent orphans!
+	if execCtx.Err() != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = exec.CommandContext(cleanupCtx, d.DockerBinary, "rm", "-f", containerName).Run()
 		cleanupCancel()
-		return nil, fmt.Errorf("%w: container %s exceeded %s", ErrTimeout, containerName, timeout)
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: container %s exceeded %s", ErrTimeout, containerName, timeout)
+		}
+		return nil, execCtx.Err()
 	}
 
 	exitCode := 0
@@ -135,6 +167,7 @@ func (d *DockerDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResul
 		ExitCode:   exitCode,
 		Stdout:     stdout.String(),
 		Stderr:     stderr.String(),
+		Truncated:  stdout.Truncated() || stderr.Truncated(),
 		DurationMS: durationMS,
 		Driver:     d.Name(),
 	}, nil
@@ -148,5 +181,5 @@ func (d *DockerDriver) Available(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(string(out)) != "" && strconv.Itoa(len(out)) != "0"
+	return strings.TrimSpace(string(out)) != ""
 }

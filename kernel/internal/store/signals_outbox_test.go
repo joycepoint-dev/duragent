@@ -86,8 +86,11 @@ func TestToolOutboxTwoPhaseCommitAndCrashRecovery(t *testing.T) {
 		t.Fatalf("BeginToolOutbox #1 unexpected: ob=%+v committed=%v err=%v", ob1, committed1, err)
 	}
 
-	// Lease expires -> Worker 2 reclaims
+	// Lease expires -> Reclaimer resets to QUEUED -> Worker 2 reclaims
 	time.Sleep(1200 * time.Millisecond)
+	if n, err := st.ReclaimExpiredLeases(ctx, 50); err != nil || n < 1 {
+		t.Fatalf("ReclaimExpiredLeases failed: n=%d err=%v", n, err)
+	}
 	reclaimed, _, err := st.PollTask(ctx, "w-recover", []string{agentType}, 10)
 	if err != nil || reclaimed == nil || reclaimed.RunID != run.RunID {
 		t.Fatalf("PollTask reclaim failed: %v", err)

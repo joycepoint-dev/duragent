@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   Play,
   RefreshCw,
   ShieldAlert,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -34,7 +35,50 @@ const STATUS_BADGE: Record<string, string> = {
   CANCELED: "bg-slate-600/25 text-slate-300 border-slate-500/30",
 };
 
+interface TreeDisplayNode {
+  record: TreeRunRecord;
+  depth: number;
+}
+
+function buildOrderedTree(nodes: TreeRunRecord[]): TreeDisplayNode[] {
+  const byId = new Map<string, TreeRunRecord>();
+  const childrenMap = new Map<string, TreeRunRecord[]>();
+  for (const n of nodes) {
+    byId.set(n.run_id, n);
+    if (n.parent_run_id) {
+      const list = childrenMap.get(n.parent_run_id) ?? [];
+      list.push(n);
+      childrenMap.set(n.parent_run_id, list);
+    }
+  }
+
+  const roots = nodes.filter((n) => !n.parent_run_id || !byId.has(n.parent_run_id));
+  const visited = new Set<string>();
+  const ordered: TreeDisplayNode[] = [];
+
+  const dfs = (node: TreeRunRecord, depth: number) => {
+    if (visited.has(node.run_id)) return;
+    visited.add(node.run_id);
+    ordered.push({ record: node, depth });
+    for (const child of childrenMap.get(node.run_id) ?? []) {
+      dfs(child, depth + 1);
+    }
+  };
+
+  for (const r of roots) {
+    dfs(r, 0);
+  }
+  for (const n of nodes) {
+    if (!visited.has(n.run_id)) {
+      dfs(n, 0);
+    }
+  }
+  return ordered;
+}
+
 export default function App() {
+  // Decoupled input draft vs committed kernelUrl so typing never causes request storms.
+  const [kernelUrlInput, setKernelUrlInput] = useState<string>("http://localhost:8080");
   const [kernelUrl, setKernelUrl] = useState<string>("http://localhost:8080");
   const api = useMemo(() => new DuragentApi(kernelUrl), [kernelUrl]);
 
@@ -43,35 +87,38 @@ export default function App() {
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
   const [inbox, setInbox] = useState<TreeRunRecord[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
 
-  // Selected run inspector state
+  // Selected run inspector state (guarded by monotonic request sequence to avoid stale races)
+  const detailReqSeq = useRef<number>(0);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [detailRun, setDetailRun] = useState<AgentRun | null>(null);
   const [detailEvents, setDetailEvents] = useState<RunEvent[]>([]);
   const [detailTree, setDetailTree] = useState<TreeRunRecord[]>([]);
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
 
-  // Fork modal state
+  // Fork modal state with dedicated in-modal error display
   const [forkTargetEvent, setForkTargetEvent] = useState<RunEvent | null>(null);
   const [forkModel, setForkModel] = useState<string>("");
   const [forkPrompt, setForkPrompt] = useState<string>("");
   const [forkPayloadDraft, setForkPayloadDraft] = useState<string>("");
+  const [forkError, setForkError] = useState<string | null>(null);
 
-  // Quick submit form
+  // Quick submit form with dedicated in-modal error display
   const [showSubmit, setShowSubmit] = useState<boolean>(false);
   const [submitAgent, setSubmitAgent] = useState<string>("refund_agent");
   const [submitVersion, setSubmitVersion] = useState<string>("v1");
   const [submitInput, setSubmitInput] = useState<string>('{"order_id":"ord_ui_001"}');
   const [submitBudget, setSubmitBudget] = useState<string>("0.50");
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   // Inbox comment map
   const [comments, setComments] = useState<Record<string, string>>({});
 
   const refreshAll = useCallback(async () => {
     setLoading(true);
-    setError(null);
     try {
       const [s, r, ib] = await Promise.all([
         api.getStats(),
@@ -81,8 +128,9 @@ export default function App() {
       setStats(s);
       setRuns(r);
       setInbox(ib);
+      setPollError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setPollError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
@@ -90,19 +138,24 @@ export default function App() {
 
   const loadRunDetail = useCallback(
     async (runId: string) => {
+      const reqId = ++detailReqSeq.current;
       setSelectedRunId(runId);
       setTab("inspector");
-      setError(null);
+      setActionError(null);
       try {
         const [{ run, events }, tree] = await Promise.all([
           api.getRun(runId),
           api.getRunTree(runId),
         ]);
+        if (detailReqSeq.current !== reqId) {
+          return; // Stale response superseded by a newer selection
+        }
         setDetailRun(run);
         setDetailEvents(events);
         setDetailTree(tree.runs ?? []);
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (detailReqSeq.current !== reqId) return;
+        setActionError(e instanceof Error ? e.message : String(e));
       }
     },
     [api]
@@ -116,9 +169,17 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [refreshAll]);
 
+  const applyKernelUrl = () => {
+    const trimmed = kernelUrlInput.trim();
+    if (trimmed && trimmed !== kernelUrl) {
+      setKernelUrl(trimmed);
+    }
+  };
+
   const handleSubmitRun = async () => {
-    setError(null);
+    setSubmitError(null);
     try {
+      JSON.parse(submitInput);
       const created = await api.submitRun({
         agentType: submitAgent.trim(),
         workflowVersion: submitVersion.trim() || "v1",
@@ -130,11 +191,12 @@ export default function App() {
       await refreshAll();
       await loadRunDetail(created.runId);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setSubmitError(e instanceof Error ? e.message : String(e));
     }
   };
 
   const openForkModal = (ev: RunEvent) => {
+    setForkError(null);
     setForkTargetEvent(ev);
     setForkModel(detailRun?.overrideModel ?? "");
     setForkPrompt(detailRun?.overridePrompt ?? "");
@@ -143,7 +205,7 @@ export default function App() {
 
   const handleExecuteFork = async () => {
     if (!detailRun || !forkTargetEvent) return;
-    setError(null);
+    setForkError(null);
     try {
       const origFormatted = prettyJson(forkTargetEvent.payloadJson);
       const overrides: Record<string, string> = {};
@@ -162,25 +224,37 @@ export default function App() {
       await refreshAll();
       await loadRunDetail(forked.runId);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setForkError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleCancelTree = async () => {
+    if (!detailRun) return;
+    setActionError(null);
+    try {
+      await api.cancelRun(detailRun.runId, true);
+      await Promise.all([loadRunDetail(detailRun.runId), refreshAll()]);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
     }
   };
 
   const handleApproval = async (run: TreeRunRecord, approved: boolean) => {
-    setError(null);
+    setActionError(null);
     try {
-      const signalName = run.WaitingSignal || "human_approval";
-      await api.sendSignal(run.RunID, signalName, {
+      const signalName = run.waiting_signal || "human_approval";
+      await api.sendSignal(run.run_id, signalName, {
         approved,
-        comment: comments[run.RunID] || (approved ? "Approved via Console" : "Rejected via Console"),
+        comment: comments[run.run_id] || (approved ? "Approved via Console" : "Rejected via Console"),
       });
       await refreshAll();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     }
   };
 
   const maxStepLatency = Math.max(1, ...detailEvents.map((e) => e.latencyMs ?? 1));
+  const orderedTree = useMemo(() => buildOrderedTree(detailTree), [detailTree]);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -238,14 +312,26 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2">
-            <input
-              value={kernelUrl}
-              onChange={(e) => setKernelUrl(e.target.value)}
-              className="hidden md:block bg-slate-950 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-300 w-48"
-              title="Kernel URL"
-            />
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                applyKernelUrl();
+              }}
+              className="hidden md:flex items-center gap-1"
+            >
+              <input
+                value={kernelUrlInput}
+                onChange={(e) => setKernelUrlInput(e.target.value)}
+                onBlur={applyKernelUrl}
+                className="bg-slate-950 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-300 w-44"
+                title="Kernel URL (press Enter to connect)"
+              />
+            </form>
             <button
-              onClick={() => setShowSubmit(true)}
+              onClick={() => {
+                setSubmitError(null);
+                setShowSubmit(true);
+              }}
               className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium flex items-center gap-1.5"
             >
               <Play className="h-3.5 w-3.5" /> Submit
@@ -262,10 +348,25 @@ export default function App() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {error && (
-          <div className="p-3 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 text-sm flex items-center gap-2">
+        {actionError && (
+          <div className="p-3 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 text-sm flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0" />
+              <span className="font-mono break-all">{actionError}</span>
+            </div>
+            <button
+              onClick={() => setActionError(null)}
+              className="p-1 text-rose-300 hover:text-white"
+              title="Dismiss"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+        {pollError && (
+          <div className="p-3 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 shrink-0" />
-            <span className="font-mono break-all">{error}</span>
+            <span className="font-mono break-all">Kernel poll error: {pollError}</span>
           </div>
         )}
 
@@ -435,10 +536,7 @@ export default function App() {
                       Refresh Trace
                     </button>
                     <button
-                      onClick={async () => {
-                        await api.cancelRun(detailRun.runId, true);
-                        await loadRunDetail(detailRun.runId);
-                      }}
+                      onClick={() => void handleCancelTree()}
                       className="px-3 py-1.5 rounded-md bg-rose-600/80 hover:bg-rose-600 text-white text-xs"
                     >
                       Cancel Tree
@@ -529,38 +627,40 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Multi-Agent Tree & I/O */}
+                  {/* Multi-Agent Tree (multi-level depth indentation) & I/O */}
                   <div className="space-y-4">
                     <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
                       <h3 className="text-sm font-semibold text-slate-200">
-                        Multi-Agent Call Tree ({detailTree.length})
+                        Multi-Agent Call Tree ({orderedTree.length})
                       </h3>
                       <div className="space-y-2">
-                        {detailTree.map((node) => {
-                          const isCurrent = node.RunID === detailRun.runId;
-                          const isChild = Boolean(node.ParentRunID);
+                        {orderedTree.map(({ record: node, depth }) => {
+                          const isCurrent = node.run_id === detailRun.runId;
                           return (
-                            <button
-                              key={node.RunID}
-                              onClick={() => void loadRunDetail(node.RunID)}
-                              className={`w-full text-left p-2.5 rounded-lg border text-xs font-mono transition ${
-                                isCurrent
-                                  ? "border-indigo-400 bg-indigo-500/10"
-                                  : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
-                              } ${isChild ? "ml-3 w-[calc(100%-0.75rem)]" : ""}`}
-                            >
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-200 truncate">
-                                  {isChild ? "└─ " : ""}
-                                  {node.AgentType}
-                                </span>
-                                <span className="text-[10px] text-slate-400">{node.Status}</span>
-                              </div>
-                              <div className="text-[11px] text-slate-500 mt-0.5">
-                                {node.RunID.slice(0, 10)} · seq={node.CurrentSeq} · $
-                                {node.BudgetUSDUsed.toFixed(5)}
-                              </div>
-                            </button>
+                            <div key={node.run_id} style={{ paddingLeft: `${Math.min(depth, 6) * 14}px` }}>
+                              <button
+                                onClick={() => void loadRunDetail(node.run_id)}
+                                className={`w-full text-left p-2.5 rounded-lg border text-xs font-mono transition ${
+                                  isCurrent
+                                    ? "border-indigo-400 bg-indigo-500/10"
+                                    : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-200 truncate">
+                                    {depth > 0 ? "└─ " : ""}
+                                    {node.agent_type}
+                                  </span>
+                                  <span className="text-[10px] text-slate-400 shrink-0">
+                                    {node.status}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  {node.run_id.slice(0, 10)} · seq={node.current_seq} · $
+                                  {node.budget_usd_used.toFixed(5)}
+                                </div>
+                              </button>
+                            </div>
                           );
                         })}
                       </div>
@@ -601,29 +701,29 @@ export default function App() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {inbox.map((item) => (
                   <div
-                    key={item.RunID}
+                    key={item.run_id}
                     className="p-5 rounded-xl border border-violet-500/30 bg-slate-900/70 space-y-3"
                   >
                     <div className="flex items-center justify-between">
                       <div>
                         <div className="font-semibold text-white">
-                          {item.AgentType}@{item.WorkflowVersion}
+                          {item.agent_type}@{item.workflow_version}
                         </div>
-                        <div className="text-xs font-mono text-slate-400">{item.RunID}</div>
+                        <div className="text-xs font-mono text-slate-400">{item.run_id}</div>
                       </div>
                       <span className="px-2 py-0.5 rounded-full text-xs font-mono bg-violet-500/20 text-violet-300 border border-violet-500/40">
-                        {item.WaitingSignal || "human_approval"}
+                        {item.waiting_signal || "human_approval"}
                       </span>
                     </div>
                     <pre className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-slate-300 overflow-x-auto">
-                      {JSON.stringify(item.InputPayload ?? {}, null, 2)}
+                      {JSON.stringify(item.input_payload ?? {}, null, 2)}
                     </pre>
                     <input
                       type="text"
                       placeholder="Reviewer comment (optional)…"
-                      value={comments[item.RunID] ?? ""}
+                      value={comments[item.run_id] ?? ""}
                       onChange={(e) =>
-                        setComments((prev) => ({ ...prev, [item.RunID]: e.target.value }))
+                        setComments((prev) => ({ ...prev, [item.run_id]: e.target.value }))
                       }
                       className="w-full rounded-md bg-slate-950 border border-slate-700 px-3 py-1.5 text-sm text-slate-200"
                     />
@@ -665,6 +765,11 @@ export default function App() {
                 Close
               </button>
             </div>
+            {forkError && (
+              <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-mono break-all">
+                {forkError}
+              </div>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
                 <label className="text-xs text-slate-400 block mb-1">Override LLM Model</label>
@@ -726,6 +831,11 @@ export default function App() {
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-6 space-y-4">
             <h3 className="text-lg font-semibold text-white">Submit Agent Run</h3>
+            {submitError && (
+              <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-mono break-all">
+                {submitError}
+              </div>
+            )}
             <div className="space-y-3">
               <div>
                 <label className="text-xs text-slate-400 block mb-1">Agent Type</label>

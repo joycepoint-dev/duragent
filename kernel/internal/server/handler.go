@@ -3,11 +3,14 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	duragentv1 "github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1"
@@ -30,6 +33,10 @@ type Handler struct {
 	wasm    sandbox.Driver
 	egress  *sandbox.EgressProxy
 	logger  *slog.Logger
+
+	// Serializes concurrent InvokeLLM budget checks within the same root_run_id tree
+	// to prevent sibling TOCTOU budget overruns.
+	budgetLocks sync.Map // map[string]*sync.Mutex
 }
 
 // NewHandler creates a ConnectRPC service handler backed by PostgreSQL Store and LLM Provider.
@@ -62,10 +69,17 @@ func (h *Handler) WithSandbox(wasm sandbox.Driver, egress *sandbox.EgressProxy) 
 	return h
 }
 
+func (h *Handler) getTreeLock(rootRunID string) *sync.Mutex {
+	val, _ := h.budgetLocks.LoadOrStore(rootRunID, &sync.Mutex{})
+	return val.(*sync.Mutex)
+}
+
 func mapStoreError(err error) error {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, store.ErrInvalidInput):
+		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, store.ErrLeaseLost):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, store.ErrNonDeterminism):
@@ -180,6 +194,9 @@ func (h *Handler) PollTask(
 	if req.Msg.WorkerId == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("worker_id is required"))
 	}
+	if len(req.Msg.AgentTypes) == 0 && len(req.Msg.AgentVersions) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("at least one agent_type or agent_version is required"))
+	}
 	run, events, err := h.store.PollTaskWithVersions(
 		ctx, req.Msg.WorkerId, req.Msg.AgentTypes, req.Msg.AgentVersions, req.Msg.LeaseSeconds,
 	)
@@ -263,9 +280,21 @@ func (h *Handler) InvokeLLM(
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id, seq > 0, and model are required"))
 	}
 
-	// 1. Check WAL first so a retried InvokeLLM never invokes the external LLM twice.
-	existing, err := h.store.GetEventBySeq(ctx, msg.RunId, msg.Seq)
-	if err == nil {
+	// Lookup run root_run_id to serialize concurrent sibling LLM calls on the same budget tree.
+	runMeta, _, err := h.store.GetRun(ctx, msg.RunId, false)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	treeLock := h.getTreeLock(runMeta.RootRunID)
+	treeLock.Lock()
+	defer treeLock.Unlock()
+
+	// 1. Verify worker lease, cancellation status, WAL dedup (AFTER lease check!), and remaining budget.
+	run, existing, err := h.store.VerifyLeaseAndBudget(ctx, msg.RunId, msg.WorkerId, msg.Seq)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	if existing != nil {
 		if existing.EventType != store.EventLLMCompleted {
 			return nil, connect.NewError(connect.CodeFailedPrecondition,
 				fmt.Errorf("%w: seq=%d has %s instead of %s", store.ErrNonDeterminism, msg.Seq, existing.EventType, store.EventLLMCompleted))
@@ -275,14 +304,6 @@ func (h *Handler) InvokeLLM(
 			ContentJson:  extractLLMContentJSON(existing.Payload),
 			Deduplicated: true,
 		}), nil
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return nil, mapStoreError(err)
-	}
-
-	// 2. Verify worker lease, step limit, and remaining shared tree USD budget before calling LLM.
-	run, err := h.store.VerifyLeaseAndBudget(ctx, msg.RunId, msg.WorkerId, msg.Seq)
-	if err != nil {
-		return nil, mapStoreError(err)
 	}
 
 	// Apply time-travel fork model/prompt overrides transparently when present on the run.
@@ -295,7 +316,7 @@ func (h *Handler) InvokeLLM(
 		effectiveMessages = prependSystemPrompt(msg.MessagesJson, *run.OverridePrompt)
 	}
 
-	// 3. Call configured LLM provider (Mock or OpenAI-compatible).
+	// 2. Call configured LLM router (SmartRouter -> Mock or OpenAI-compatible).
 	llmResp, err := h.llm.Invoke(ctx, llmrouter.InvokeRequest{
 		Model:              effectiveModel,
 		MessagesJSON:       effectiveMessages,
@@ -306,7 +327,8 @@ func (h *Handler) InvokeLLM(
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("llm invoke failed: %w", err))
 	}
 
-	// 4. Durably record LLM_COMPLETED in WAL and deduct cost atomically.
+	// 3. Durably record LLM_COMPLETED and REAL spend BEFORE checking post-spend budget circuit break,
+	// so real external USD charges are never lost from accounting!
 	recordedModel := effectiveModel
 	if llmResp.EffectiveModel != "" {
 		recordedModel = llmResp.EffectiveModel
@@ -324,21 +346,22 @@ func (h *Handler) InvokeLLM(
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 
-	idemSum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:llm:%s", msg.RunId, msg.Seq, effectiveModel)))
+	idemSum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:llm:%s", msg.RunId, msg.Seq, recordedModel)))
 	idemKey := hex.EncodeToString(idemSum[:])
 
 	ev, dedup, err := h.store.AppendEvent(ctx, store.AppendEventParams{
-		RunID:            msg.RunId,
-		WorkerID:         msg.WorkerId,
-		Seq:              msg.Seq,
-		EventType:        store.EventLLMCompleted,
-		StepName:         effectiveModel,
-		IdempotencyKey:   idemKey,
-		Payload:          payloadBytes,
-		CostUSD:          llmResp.CostUSD,
-		PromptTokens:     llmResp.PromptTokens,
-		CompletionTokens: llmResp.CompletionTokens,
-		LatencyMS:        llmResp.LatencyMS,
+		RunID:                  msg.RunId,
+		WorkerID:               msg.WorkerId,
+		Seq:                    msg.Seq,
+		EventType:              store.EventLLMCompleted,
+		StepName:               recordedModel,
+		IdempotencyKey:         idemKey,
+		Payload:                payloadBytes,
+		CostUSD:                llmResp.CostUSD,
+		PromptTokens:           llmResp.PromptTokens,
+		CompletionTokens:       llmResp.CompletionTokens,
+		LatencyMS:              llmResp.LatencyMS,
+		RecordBeforeCircuitBrk: true,
 	})
 	if err != nil {
 		return nil, mapStoreError(err)
@@ -536,8 +559,11 @@ func (h *Handler) ExecuteTool(
 		}), nil
 	}
 
+	start := time.Now()
 	var respJSON []byte
 	var execErr error
+	var errCode connect.Code = connect.CodeInternal
+
 	switch msg.ToolName {
 	case "egress_http":
 		var payload struct {
@@ -548,6 +574,7 @@ func (h *Handler) ExecuteTool(
 		}
 		if err := json.Unmarshal([]byte(msg.RequestJson), &payload); err != nil {
 			execErr = fmt.Errorf("invalid egress_http request json: %w", err)
+			errCode = connect.CodeInvalidArgument
 		} else {
 			egResp, err := h.egress.Do(ctx, sandbox.EgressRequest{
 				RunID:   msg.RunId,
@@ -558,6 +585,11 @@ func (h *Handler) ExecuteTool(
 			})
 			if err != nil {
 				execErr = err
+				if errors.Is(err, sandbox.ErrEgressBlocked) {
+					errCode = connect.CodePermissionDenied
+				} else {
+					errCode = connect.CodeUnavailable
+				}
 			} else {
 				respJSON, _ = json.Marshal(map[string]any{
 					"status_code": egResp.StatusCode,
@@ -566,10 +598,67 @@ func (h *Handler) ExecuteTool(
 				})
 			}
 		}
+
+	case "wasm_exec":
+		var payload struct {
+			WasmBase64   string            `json:"wasm_base64"`
+			FunctionName string            `json:"function_name"`
+			Args         []uint64          `json:"args"`
+			Stdin        string            `json:"stdin"`
+			Env          map[string]string `json:"env"`
+			TimeoutMS    int64             `json:"timeout_ms"`
+			MemoryMB     int64             `json:"memory_mb"`
+		}
+		if err := json.Unmarshal([]byte(msg.RequestJson), &payload); err != nil {
+			execErr = fmt.Errorf("invalid wasm_exec request json: %w", err)
+			errCode = connect.CodeInvalidArgument
+		} else {
+			wasmBytes, decErr := base64.StdEncoding.DecodeString(payload.WasmBase64)
+			if decErr != nil {
+				execErr = fmt.Errorf("invalid wasm_base64: %w", decErr)
+				errCode = connect.CodeInvalidArgument
+			} else {
+				execRes, err := h.wasm.Execute(ctx, sandbox.ExecRequest{
+					WasmBytes:    wasmBytes,
+					FunctionName: payload.FunctionName,
+					Args:         payload.Args,
+					Stdin:        []byte(payload.Stdin),
+					Env:          payload.Env,
+					Timeout:      time.Duration(payload.TimeoutMS) * time.Millisecond,
+					MemoryMB:     payload.MemoryMB,
+				})
+				if err != nil {
+					execErr = err
+					switch {
+					case errors.Is(err, sandbox.ErrTimeout):
+						errCode = connect.CodeDeadlineExceeded
+					case errors.Is(err, sandbox.ErrMemoryLimit):
+						errCode = connect.CodeResourceExhausted
+					case errors.Is(err, sandbox.ErrInvalidRequest):
+						errCode = connect.CodeInvalidArgument
+					default:
+						errCode = connect.CodeInternal
+					}
+				} else {
+					respJSON, _ = json.Marshal(map[string]any{
+						"exit_code":   execRes.ExitCode,
+						"stdout":      execRes.Stdout,
+						"stderr":      execRes.Stderr,
+						"truncated":   execRes.Truncated,
+						"return_vals": execRes.ReturnVals,
+						"duration_ms": execRes.DurationMS,
+						"driver":      execRes.Driver,
+					})
+				}
+			}
+		}
+
 	default:
 		execErr = fmt.Errorf("unsupported kernel-side tool %q", msg.ToolName)
+		errCode = connect.CodeInvalidArgument
 	}
 
+	latencyMS := int32(max(1, time.Since(start).Milliseconds()))
 	if execErr != nil {
 		_, _, _, _ = h.store.CommitToolOutbox(ctx, store.CommitToolOutboxParams{
 			RunID:          msg.RunId,
@@ -579,11 +668,9 @@ func (h *Handler) ExecuteTool(
 			IdempotencyKey: ob.IdempotencyKey,
 			Success:        false,
 			ErrorMessage:   execErr.Error(),
+			LatencyMS:      latencyMS,
 		})
-		if errors.Is(execErr, sandbox.ErrEgressBlocked) {
-			return nil, connect.NewError(connect.CodePermissionDenied, execErr)
-		}
-		return nil, connect.NewError(connect.CodeInvalidArgument, execErr)
+		return nil, connect.NewError(errCode, execErr)
 	}
 
 	_, ev, dedup, err := h.store.CommitToolOutbox(ctx, store.CommitToolOutboxParams{
@@ -594,6 +681,7 @@ func (h *Handler) ExecuteTool(
 		IdempotencyKey:  ob.IdempotencyKey,
 		Success:         true,
 		ResponsePayload: respJSON,
+		LatencyMS:       latencyMS,
 	})
 	if err != nil {
 		return nil, mapStoreError(err)

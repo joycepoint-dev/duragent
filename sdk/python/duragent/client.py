@@ -11,8 +11,10 @@ import httpx
 from duragent.exceptions import (
     BudgetExceededError,
     DuragentError,
+    LeaseLostError,
     NonDeterminismError,
     RunCanceledError,
+    TransientKernelError,
 )
 
 
@@ -21,17 +23,27 @@ class KernelClient:
 
     SERVICE_PREFIX = "/duragent.v1.DuragentService"
 
-    def __init__(self, base_url: str = "http://localhost:8080", timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str = "http://localhost:8080",
+        timeout: float = 30.0,
+        api_token: str | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout)
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_token:
+            headers["Authorization"] = f"Bearer {api_token}"
+        self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout, headers=headers)
 
     async def call(self, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Invoke a unary ConnectRPC method using JSON encoding."""
-        resp = await self._client.post(
-            f"{self.SERVICE_PREFIX}/{method}",
-            json=payload or {},
-            headers={"Content-Type": "application/json"},
-        )
+        try:
+            resp = await self._client.post(
+                f"{self.SERVICE_PREFIX}/{method}",
+                json=payload or {},
+            )
+        except httpx.HTTPError as exc:
+            raise TransientKernelError(f"{method} transport error: {exc}") from exc
         if resp.status_code >= 400:
             self._raise_connect_error(method, resp)
         return resp.json()
@@ -42,16 +54,22 @@ class KernelClient:
         message = resp.text
         with contextlib.suppress(ValueError):
             body = resp.json()
-            code = body.get("code", code)
-            message = body.get("message", message)
+            code = str(body.get("code", code))
+            message = str(body.get("message", message))
 
         lower = message.lower()
-        if "non-deterministic" in lower:
-            raise NonDeterminismError(f"{method} failed ({code}): {message}")
-        if "budget" in lower or "max steps" in lower or "max_steps" in lower:
-            raise BudgetExceededError(f"{method} failed ({code}): {message}")
-        if code == "canceled" or "canceled" in lower:
+        # Map strictly by ConnectRPC canonical error code rather than fragile substring heuristics!
+        if code == "canceled":
             raise RunCanceledError(f"{method} failed ({code}): {message}")
+        if code == "resource_exhausted":
+            raise BudgetExceededError(f"{method} failed ({code}): {message}")
+        if code in ("unavailable", "deadline_exceeded") or resp.status_code in (502, 503, 504):
+            raise TransientKernelError(f"{method} failed ({resp.status_code}/{code}): {message}")
+        if code == "failed_precondition":
+            if "non-deterministic" in lower:
+                raise NonDeterminismError(f"{method} failed ({code}): {message}")
+            if "lease" in lower:
+                raise LeaseLostError(f"{method} failed ({code}): {message}")
         raise DuragentError(f"{method} failed ({resp.status_code}/{code}): {message}")
 
     async def health_check(self) -> dict[str, Any]:
@@ -71,7 +89,7 @@ class KernelClient:
         payload: dict[str, Any] = {
             "agentType": agent_type,
             "workflowVersion": workflow_version,
-            "inputJson": json.dumps(input_data or {}),
+            "inputJson": json.dumps(input_data if input_data is not None else {}),
             "priority": priority,
             "maxSteps": max_steps,
             "budgetUsdLimit": budget_usd_limit,
@@ -199,7 +217,7 @@ class KernelClient:
             {
                 "runId": run_id,
                 "workerId": worker_id,
-                "outputJson": json.dumps(output if output is not None else {}),
+                "outputJson": json.dumps(output),
             },
         )
 
@@ -303,7 +321,7 @@ class KernelClient:
                 "toolName": tool_name,
                 "idempotencyKey": idempotency_key,
                 "success": success,
-                "responseJson": json.dumps(response_data if response_data is not None else {}),
+                "responseJson": json.dumps(response_data),
                 "errorMessage": error_message,
                 "compensated": compensated,
                 "latencyMs": latency_ms,

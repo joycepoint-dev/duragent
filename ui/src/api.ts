@@ -51,18 +51,18 @@ export interface StatsSnapshot {
 }
 
 export interface TreeRunRecord {
-  RunID: string;
-  ParentRunID?: string | null;
-  RootRunID: string;
-  AgentType: string;
-  WorkflowVersion: string;
-  Status: string;
-  CurrentSeq: number;
-  BudgetUSDUsed: number;
-  BudgetUSDLimit: number;
-  WaitingSignal?: string | null;
-  InputPayload?: unknown;
-  CreatedAt?: string;
+  run_id: string;
+  parent_run_id?: string | null;
+  root_run_id: string;
+  agent_type: string;
+  workflow_version: string;
+  status: string;
+  current_seq: number;
+  budget_usd_used: number;
+  budget_usd_limit: number;
+  waiting_signal?: string | null;
+  input_payload?: unknown;
+  created_at?: string;
 }
 
 export class DuragentApi {

@@ -7,20 +7,24 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
 )
 
+const defaultMaxAuditEntries = 10_000
+
 // EgressRule defines an allowlisted outbound destination and the secret credential
 // that the kernel proxy injects strictly server-side (never exposed to sandboxes).
 type EgressRule struct {
-	AllowedHost         string   // Exact host[:port], e.g. "api.stripe.com" or "127.0.0.1:19001"
-	AllowedPathPrefixes []string // Optional path prefixes, e.g. ["/v1/refunds"]
-	AllowedMethods      []string // Optional HTTP methods, e.g. ["GET", "POST"]
-	InjectHeaderName    string   // e.g. "Authorization"
-	InjectHeaderFormat  string   // e.g. "Bearer %s" (defaults to "%s")
-	SecretName          string   // Key inside the Vault
+	AllowedHost         string   `json:"allowed_host"`          // Exact host[:port], e.g. "api.stripe.com"
+	AllowedSchemes      []string `json:"allowed_schemes"`       // Defaults to ["https"] when empty
+	AllowedPathPrefixes []string `json:"allowed_path_prefixes"` // Segment-safe path prefixes, e.g. ["/v1/refunds"]
+	AllowedMethods      []string `json:"allowed_methods"`       // Optional HTTP methods, e.g. ["GET", "POST"]
+	InjectHeaderName    string   `json:"inject_header_name"`    // e.g. "Authorization"
+	InjectHeaderFormat  string   `json:"inject_header_format"`  // e.g. "Bearer %s" (defaults to "%s")
+	SecretName          string   `json:"secret_name"`           // Key inside the Vault
 }
 
 // AuditEntry captures every allowed and blocked outbound egress attempt.
@@ -51,14 +55,16 @@ type EgressResponse struct {
 	Body       []byte
 }
 
-// EgressProxy enforces default-deny egress allowlists, injects Vault secrets inside
-// the kernel Ring-0 boundary, blocks SSRF/redirect escapes, and records audit logs.
+// EgressProxy enforces default-deny egress allowlists, segment-safe path matching,
+// strict same-host / non-downgrade redirect protection, Vault credential injection,
+// full body & header secret redaction, and bounded audit logging.
 type EgressProxy struct {
-	mu      sync.RWMutex
-	secrets map[string]string
-	rules   []EgressRule
-	audit   []AuditEntry
-	client  *http.Client
+	mu              sync.RWMutex
+	secrets         map[string]string
+	rules           []EgressRule
+	audit           []AuditEntry
+	maxAuditEntries int
+	client          *http.Client
 }
 
 // NewEgressProxy creates a default-deny Egress Credential Vault Proxy.
@@ -71,18 +77,37 @@ func NewEgressProxy(secrets map[string]string, rules []EgressRule) *EgressProxy 
 	copy(rulesCopy, rules)
 
 	p := &EgressProxy{
-		secrets: secCopy,
-		rules:   rulesCopy,
+		secrets:         secCopy,
+		rules:           rulesCopy,
+		maxAuditEntries: defaultMaxAuditEntries,
 	}
 	p.client = &http.Client{
 		Timeout: 15 * time.Second,
-		// Block redirect escapes to non-whitelisted hosts!
+		// Strictly block cross-host redirects AND HTTPS->HTTP downgrades to prevent credential leakage!
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("%w: too many redirects", ErrEgressBlocked)
 			}
-			if _, ok := p.matchRule(req.Method, req.URL); !ok {
-				return fmt.Errorf("%w: redirect to non-allowlisted target %s", ErrEgressBlocked, req.URL.Host)
+			orig := via[0].URL
+			if !strings.EqualFold(req.URL.Host, orig.Host) {
+				return fmt.Errorf("%w: cross-host redirect from %s to %s blocked", ErrEgressBlocked, orig.Host, req.URL.Host)
+			}
+			if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("%w: https->%s downgrade redirect blocked", ErrEgressBlocked, req.URL.Scheme)
+			}
+			if hasPathTraversal(req.URL) {
+				return fmt.Errorf("%w: path traversal in redirect target blocked", ErrEgressBlocked)
+			}
+			rule, ok := p.matchRule(req.Method, req.URL)
+			if !ok {
+				return fmt.Errorf("%w: redirect target %s%s not allowlisted", ErrEgressBlocked, req.URL.Host, req.URL.Path)
+			}
+			// Strip all Vault-managed headers and re-inject strictly for the matched rule.
+			p.stripManagedHeaders(req.Header)
+			if rule.SecretName != "" && rule.InjectHeaderName != "" {
+				if val, exists := p.getSecret(rule.SecretName); exists {
+					req.Header.Set(rule.InjectHeaderName, formatHeaderValue(rule.InjectHeaderFormat, val))
+				}
 			}
 			return nil
 		},
@@ -102,8 +127,43 @@ func (p *EgressProxy) AuditLog() []AuditEntry {
 func (p *EgressProxy) recordAudit(entry AuditEntry) {
 	entry.Timestamp = time.Now().UTC()
 	p.mu.Lock()
+	if len(p.audit) >= p.maxAuditEntries {
+		// Drop oldest 10% to keep O(1) amortized bounded memory.
+		drop := max(1, p.maxAuditEntries/10)
+		copy(p.audit, p.audit[drop:])
+		p.audit = p.audit[:len(p.audit)-drop]
+	}
 	p.audit = append(p.audit, entry)
 	p.mu.Unlock()
+}
+
+func (p *EgressProxy) getSecret(name string) (string, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	val, ok := p.secrets[name]
+	return val, ok
+}
+
+func (p *EgressProxy) stripManagedHeaders(h http.Header) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, r := range p.rules {
+		if r.InjectHeaderName != "" {
+			h.Del(r.InjectHeaderName)
+		}
+	}
+}
+
+func hasPathTraversal(u *url.URL) bool {
+	lowerRaw := strings.ToLower(u.EscapedPath() + "|" + u.RawPath + "|" + u.Path)
+	if strings.Contains(lowerRaw, "..") ||
+		strings.Contains(lowerRaw, "%2e") ||
+		strings.Contains(lowerRaw, "%2f") ||
+		strings.Contains(lowerRaw, "%5c") ||
+		strings.Contains(lowerRaw, "\\") {
+		return true
+	}
+	return false
 }
 
 func (p *EgressProxy) matchRule(method string, u *url.URL) (*EgressRule, bool) {
@@ -114,6 +174,11 @@ func (p *EgressProxy) matchRule(method string, u *url.URL) (*EgressRule, bool) {
 		// Reject userinfo credential-confusion / SSRF URLs like http://allowed@evil.com
 		return nil, false
 	}
+	if hasPathTraversal(u) {
+		return nil, false
+	}
+
+	cleanedPath := path.Clean("/" + strings.TrimPrefix(u.Path, "/"))
 
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -122,10 +187,17 @@ func (p *EgressProxy) matchRule(method string, u *url.URL) (*EgressRule, bool) {
 		if !strings.EqualFold(r.AllowedHost, u.Host) {
 			continue
 		}
+		schemes := r.AllowedSchemes
+		if len(schemes) == 0 {
+			schemes = []string{"https"}
+		}
+		if !containsFold(schemes, u.Scheme) {
+			continue
+		}
 		if len(r.AllowedMethods) > 0 && !containsFold(r.AllowedMethods, method) {
 			continue
 		}
-		if len(r.AllowedPathPrefixes) > 0 && !hasAnyPrefix(u.Path, r.AllowedPathPrefixes) {
+		if len(r.AllowedPathPrefixes) > 0 && !matchesPathSegmentPrefix(cleanedPath, r.AllowedPathPrefixes) {
 			continue
 		}
 		return r, true
@@ -134,7 +206,7 @@ func (p *EgressProxy) matchRule(method string, u *url.URL) (*EgressRule, bool) {
 }
 
 // Do validates the request against the allowlist, injects the Vault credential strictly
-// server-side, forwards the request, and records an immutable audit log entry.
+// server-side, forwards the request, redacts secrets from BOTH body and headers, and logs an audit entry.
 func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressResponse, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
@@ -160,9 +232,9 @@ func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressRespons
 			Method:    method,
 			TargetURL: req.URL,
 			Allowed:   false,
-			Reason:    fmt.Sprintf("target %s %s%s not in egress allowlist", method, parsed.Host, parsed.Path),
+			Reason:    fmt.Sprintf("target %s %s://%s%s not in egress allowlist", method, parsed.Scheme, parsed.Host, parsed.Path),
 		})
-		return nil, fmt.Errorf("%w: %s %s%s is not allowlisted", ErrEgressBlocked, method, parsed.Host, parsed.Path)
+		return nil, fmt.Errorf("%w: %s %s://%s%s is not allowlisted", ErrEgressBlocked, method, parsed.Scheme, parsed.Host, parsed.Path)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, method, parsed.String(), bytes.NewReader(req.Body))
@@ -170,7 +242,6 @@ func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressRespons
 		return nil, fmt.Errorf("build egress request: %w", err)
 	}
 	for k, v := range req.Headers {
-		// Prevent caller from manually spoofing the Vault-managed credential header.
 		if rule.InjectHeaderName != "" && strings.EqualFold(k, rule.InjectHeaderName) {
 			continue
 		}
@@ -179,9 +250,7 @@ func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressRespons
 
 	secretInjected := ""
 	if rule.SecretName != "" && rule.InjectHeaderName != "" {
-		p.mu.RLock()
-		secretVal, exists := p.secrets[rule.SecretName]
-		p.mu.RUnlock()
+		secretVal, exists := p.getSecret(rule.SecretName)
 		if !exists {
 			p.recordAudit(AuditEntry{
 				RunID:     req.RunID,
@@ -192,11 +261,7 @@ func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressRespons
 			})
 			return nil, fmt.Errorf("vault secret %q not found", rule.SecretName)
 		}
-		hdrFmt := rule.InjectHeaderFormat
-		if hdrFmt == "" {
-			hdrFmt = "%s"
-		}
-		httpReq.Header.Set(rule.InjectHeaderName, fmt.Sprintf(hdrFmt, secretVal))
+		httpReq.Header.Set(rule.InjectHeaderName, formatHeaderValue(rule.InjectHeaderFormat, secretVal))
 		secretInjected = rule.SecretName
 	}
 
@@ -219,14 +284,21 @@ func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressRespons
 		return nil, fmt.Errorf("read egress response: %w", err)
 	}
 
-	// Sanitize response body/headers so upstream echo endpoints can never leak Vault secrets back!
+	// Redact Vault secrets across BOTH response body AND every response header!
 	p.mu.RLock()
+	secretsSnapshot := make([]string, 0, len(p.secrets))
 	for _, secVal := range p.secrets {
-		if secVal != "" && bytes.Contains(bodyBytes, []byte(secVal)) {
-			bodyBytes = bytes.ReplaceAll(bodyBytes, []byte(secVal), []byte("[REDACTED_BY_VAULT]"))
+		if secVal != "" {
+			secretsSnapshot = append(secretsSnapshot, secVal)
 		}
 	}
 	p.mu.RUnlock()
+
+	for _, secVal := range secretsSnapshot {
+		if bytes.Contains(bodyBytes, []byte(secVal)) {
+			bodyBytes = bytes.ReplaceAll(bodyBytes, []byte(secVal), []byte("[REDACTED_BY_VAULT]"))
+		}
+	}
 
 	respHeaders := make(map[string]string, len(resp.Header))
 	for k, vals := range resp.Header {
@@ -234,7 +306,13 @@ func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressRespons
 			continue
 		}
 		if len(vals) > 0 {
-			respHeaders[k] = vals[0]
+			val := vals[0]
+			for _, secVal := range secretsSnapshot {
+				if strings.Contains(val, secVal) {
+					val = strings.ReplaceAll(val, secVal, "[REDACTED_BY_VAULT]")
+				}
+			}
+			respHeaders[k] = val
 		}
 	}
 
@@ -255,6 +333,13 @@ func (p *EgressProxy) Do(ctx context.Context, req EgressRequest) (*EgressRespons
 	}, nil
 }
 
+func formatHeaderValue(hdrFmt, secretVal string) string {
+	if hdrFmt == "" {
+		return secretVal
+	}
+	return fmt.Sprintf(hdrFmt, secretVal)
+}
+
 func containsFold(slice []string, target string) bool {
 	for _, item := range slice {
 		if strings.EqualFold(item, target) {
@@ -264,9 +349,15 @@ func containsFold(slice []string, target string) bool {
 	return false
 }
 
-func hasAnyPrefix(path string, prefixes []string) bool {
-	for _, pref := range prefixes {
-		if strings.HasPrefix(path, pref) {
+// matchesPathSegmentPrefix checks path prefix by whole path segments so "/v1/refunds"
+// matches "/v1/refunds" and "/v1/refunds/123" but NEVER "/v1/refunds_admin".
+func matchesPathSegmentPrefix(cleanedPath string, prefixes []string) bool {
+	for _, rawPref := range prefixes {
+		pref := path.Clean("/" + strings.TrimPrefix(rawPref, "/"))
+		if pref == "/" {
+			return true
+		}
+		if cleanedPath == pref || strings.HasPrefix(cleanedPath, pref+"/") {
 			return true
 		}
 	}

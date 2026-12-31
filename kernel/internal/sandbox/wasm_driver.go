@@ -13,8 +13,10 @@ import (
 	"github.com/tetratelabs/wazero/sys"
 )
 
+const maxWasmMemoryMB = 4096 // 4 GiB (65536 WebAssembly pages, avoids uint32 overflow)
+
 // WasmDriver runs untrusted WebAssembly modules in a pure-Go wazero sandbox
-// with zero CGO, millisecond cold start, hard memory/timeout limits, and zero
+// with zero CGO, millisecond cold start, hard memory/timeout/output limits, and zero
 // access to host environment variables, host filesystem, or network sockets.
 type WasmDriver struct{}
 
@@ -29,7 +31,7 @@ func (d *WasmDriver) Name() string {
 
 func (d *WasmDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResult, error) {
 	if len(req.WasmBytes) == 0 {
-		return nil, fmt.Errorf("wasm_bytes is required for wazero sandbox")
+		return nil, fmt.Errorf("%w: wasm_bytes is required for wazero sandbox", ErrInvalidRequest)
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -38,6 +40,9 @@ func (d *WasmDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResult,
 	memMB := req.MemoryMB
 	if memMB <= 0 {
 		memMB = 64
+	}
+	if memMB > maxWasmMemoryMB {
+		return nil, fmt.Errorf("%w: memory_mb=%d exceeds max allowed %d", ErrInvalidRequest, memMB, maxWasmMemoryMB)
 	}
 	// WebAssembly linear memory page size is 64 KiB -> 16 pages per MiB.
 	maxPages := uint32(memMB * 16)
@@ -60,12 +65,13 @@ func (d *WasmDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResult,
 		return nil, fmt.Errorf("instantiate WASI: %w", err)
 	}
 
-	var stdout, stderr bytes.Buffer
+	stdout := newLimitedBuffer(req.MaxOutputBytes)
+	stderr := newLimitedBuffer(req.MaxOutputBytes)
 	modCfg := wazero.NewModuleConfig().
 		WithName("sandbox").
 		WithStdin(bytes.NewReader(req.Stdin)).
-		WithStdout(&stdout).
-		WithStderr(&stderr)
+		WithStdout(stdout).
+		WithStderr(stderr)
 
 	// Explicitly inject ONLY caller-approved safe env vars; NEVER inherit host os.Environ()!
 	// And intentionally do NOT mount any host FS (no WithFS) or sockets!
@@ -80,7 +86,7 @@ func (d *WasmDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResult,
 
 	mod, err := rt.InstantiateWithConfig(execCtx, req.WasmBytes, modCfg)
 	if err != nil {
-		return d.handleExecError(execCtx, err, stdout.String(), stderr.String(), start)
+		return d.handleExecError(execCtx, err, stdout, stderr, start)
 	}
 	defer func() { _ = mod.Close(context.Background()) }()
 
@@ -88,11 +94,11 @@ func (d *WasmDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResult,
 	if req.FunctionName != "" && req.FunctionName != "_start" {
 		fn := mod.ExportedFunction(req.FunctionName)
 		if fn == nil {
-			return nil, fmt.Errorf("exported wasm function %q not found", req.FunctionName)
+			return nil, fmt.Errorf("%w: exported wasm function %q not found", ErrInvalidRequest, req.FunctionName)
 		}
 		vals, callErr := fn.Call(execCtx, req.Args...)
 		if callErr != nil {
-			return d.handleExecError(execCtx, callErr, stdout.String(), stderr.String(), start)
+			return d.handleExecError(execCtx, callErr, stdout, stderr, start)
 		}
 		returnVals = vals
 	}
@@ -101,6 +107,7 @@ func (d *WasmDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResult,
 		ExitCode:   0,
 		Stdout:     stdout.String(),
 		Stderr:     stderr.String(),
+		Truncated:  stdout.Truncated() || stderr.Truncated(),
 		ReturnVals: returnVals,
 		DurationMS: max(1, time.Since(start).Milliseconds()),
 		Driver:     d.Name(),
@@ -110,7 +117,7 @@ func (d *WasmDriver) Execute(ctx context.Context, req ExecRequest) (*ExecResult,
 func (d *WasmDriver) handleExecError(
 	execCtx context.Context,
 	err error,
-	stdout, stderr string,
+	stdout, stderr *limitedBuffer,
 	start time.Time,
 ) (*ExecResult, error) {
 	var exitErr *sys.ExitError
@@ -120,8 +127,9 @@ func (d *WasmDriver) handleExecError(
 		}
 		return &ExecResult{
 			ExitCode:   int(exitErr.ExitCode()),
-			Stdout:     stdout,
-			Stderr:     stderr,
+			Stdout:     stdout.String(),
+			Stderr:     stderr.String(),
+			Truncated:  stdout.Truncated() || stderr.Truncated(),
 			DurationMS: max(1, time.Since(start).Milliseconds()),
 			Driver:     d.Name(),
 		}, nil

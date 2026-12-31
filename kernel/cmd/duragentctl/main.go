@@ -72,6 +72,41 @@ func runCLI(args []string, out io.Writer) error {
 	}
 }
 
+// parseMixedArgs parses flags and positional arguments in ANY order (e.g.
+// `--kernel URL <run_id> --events` OR `<run_id> --events --kernel URL`).
+func parseMixedArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positionals []string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flagArgs = append(flagArgs, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				if f := fs.Lookup(name); f != nil {
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flagArgs = append(flagArgs, args[i])
+						}
+					}
+				}
+			}
+		} else {
+			positionals = append(positionals, arg)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, err
+	}
+	positionals = append(positionals, fs.Args()...)
+	return positionals, nil
+}
+
 func newClient(kernelURL string) duragentv1connect.DuragentServiceClient {
 	return duragentv1connect.NewDuragentServiceClient(&http.Client{Timeout: 15 * time.Second}, strings.TrimRight(kernelURL, "/"))
 }
@@ -79,7 +114,7 @@ func newClient(kernelURL string) duragentv1connect.DuragentServiceClient {
 func cmdHealth(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("health", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Duragent kernel base URL")
-	if err := fs.Parse(args); err != nil {
+	if _, err := parseMixedArgs(fs, args); err != nil {
 		return err
 	}
 	resp, err := newClient(*kernelURL).HealthCheck(context.Background(), connect.NewRequest(&duragentv1.HealthCheckRequest{}))
@@ -94,7 +129,7 @@ func cmdStats(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Duragent kernel base URL")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
-	if err := fs.Parse(args); err != nil {
+	if _, err := parseMixedArgs(fs, args); err != nil {
 		return err
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -138,8 +173,6 @@ func cmdStats(args []string, out io.Writer) error {
 }
 
 func cmdRunSubmit(args []string, out io.Writer) error {
-	// Support both `submit <agent_type> --flags` and `submit --flags <agent_type>`.
-	positional, flagArgs := splitLeadingPositionals(args, 1)
 	fs := flag.NewFlagSet("run submit", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Kernel URL")
 	inputJSON := fs.String("input", "{}", "Input JSON payload")
@@ -147,10 +180,10 @@ func cmdRunSubmit(args []string, out io.Writer) error {
 	priority := fs.Int("priority", 100, "Scheduling priority")
 	maxSteps := fs.Int("max-steps", 100, "Maximum steps")
 	budgetUSD := fs.Float64("budget-usd", 1.0, "USD budget limit")
-	if err := fs.Parse(flagArgs); err != nil {
+	positional, err := parseMixedArgs(fs, args)
+	if err != nil {
 		return err
 	}
-	positional = append(positional, fs.Args()...)
 	if len(positional) < 1 {
 		return fmt.Errorf("agent_type is required: duragentctl run submit <agent_type> [--input JSON]")
 	}
@@ -173,14 +206,13 @@ func cmdRunSubmit(args []string, out io.Writer) error {
 }
 
 func cmdRunInspect(args []string, out io.Writer) error {
-	positional, flagArgs := splitLeadingPositionals(args, 1)
 	fs := flag.NewFlagSet("run inspect", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Kernel URL")
 	includeEvents := fs.Bool("events", false, "Include WAL event timeline")
-	if err := fs.Parse(flagArgs); err != nil {
+	positional, err := parseMixedArgs(fs, args)
+	if err != nil {
 		return err
 	}
-	positional = append(positional, fs.Args()...)
 	if len(positional) < 1 {
 		return fmt.Errorf("run_id is required: duragentctl run inspect <run_id> [--events]")
 	}
@@ -219,17 +251,44 @@ func cmdRunInspect(args []string, out io.Writer) error {
 	return nil
 }
 
+func parseRunStatusFlag(s string) (duragentv1.RunStatus, error) {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "":
+		return duragentv1.RunStatus_RUN_STATUS_UNSPECIFIED, nil
+	case "QUEUED":
+		return duragentv1.RunStatus_RUN_STATUS_QUEUED, nil
+	case "RUNNING":
+		return duragentv1.RunStatus_RUN_STATUS_RUNNING, nil
+	case "SUSPENDED":
+		return duragentv1.RunStatus_RUN_STATUS_SUSPENDED, nil
+	case "COMPLETED":
+		return duragentv1.RunStatus_RUN_STATUS_COMPLETED, nil
+	case "FAILED":
+		return duragentv1.RunStatus_RUN_STATUS_FAILED, nil
+	case "CANCELED":
+		return duragentv1.RunStatus_RUN_STATUS_CANCELED, nil
+	default:
+		return duragentv1.RunStatus_RUN_STATUS_UNSPECIFIED, fmt.Errorf("invalid status %q (expected QUEUED|RUNNING|SUSPENDED|COMPLETED|FAILED|CANCELED)", s)
+	}
+}
+
 func cmdRunList(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("run list", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Kernel URL")
+	statusStr := fs.String("status", "", "Filter by status (QUEUED|RUNNING|SUSPENDED|COMPLETED|FAILED|CANCELED)")
 	agentType := fs.String("agent-type", "", "Filter by agent_type")
 	limit := fs.Int("limit", 25, "Max runs to list")
-	if err := fs.Parse(args); err != nil {
+	if _, err := parseMixedArgs(fs, args); err != nil {
+		return err
+	}
+	statusFilter, err := parseRunStatusFlag(*statusStr)
+	if err != nil {
 		return err
 	}
 	resp, err := newClient(*kernelURL).ListRuns(context.Background(), connect.NewRequest(&duragentv1.ListRunsRequest{
-		AgentType: *agentType,
-		Limit:     int32(*limit),
+		StatusFilter: statusFilter,
+		AgentType:    *agentType,
+		Limit:        int32(*limit),
 	}))
 	if err != nil {
 		return err
@@ -242,14 +301,13 @@ func cmdRunList(args []string, out io.Writer) error {
 }
 
 func cmdRunSignal(args []string, out io.Writer) error {
-	positional, flagArgs := splitLeadingPositionals(args, 2)
 	fs := flag.NewFlagSet("run signal", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Kernel URL")
 	payload := fs.String("payload", "{}", "Signal payload JSON")
-	if err := fs.Parse(flagArgs); err != nil {
+	positional, err := parseMixedArgs(fs, args)
+	if err != nil {
 		return err
 	}
-	positional = append(positional, fs.Args()...)
 	if len(positional) < 2 {
 		return fmt.Errorf("usage: duragentctl run signal <run_id> <signal_name> [--payload JSON]")
 	}
@@ -266,7 +324,6 @@ func cmdRunSignal(args []string, out io.Writer) error {
 }
 
 func cmdRunFork(args []string, out io.Writer) error {
-	positional, flagArgs := splitLeadingPositionals(args, 1)
 	fs := flag.NewFlagSet("run fork", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Kernel URL")
 	fromSeq := fs.Int("from-seq", 0, "Copy events 1..from-seq")
@@ -275,10 +332,10 @@ func cmdRunFork(args []string, out io.Writer) error {
 	overrideInput := fs.String("override-input", "", "Override input JSON")
 	var overrideEvents multiStringFlag
 	fs.Var(&overrideEvents, "override-event", "Override event payload as seq=JSON (repeatable)")
-	if err := fs.Parse(flagArgs); err != nil {
+	positional, err := parseMixedArgs(fs, args)
+	if err != nil {
 		return err
 	}
-	positional = append(positional, fs.Args()...)
 	if len(positional) < 1 {
 		return fmt.Errorf("usage: duragentctl run fork <run_id> --from-seq N [--override-model M]")
 	}
@@ -314,15 +371,14 @@ func cmdRunFork(args []string, out io.Writer) error {
 }
 
 func cmdRunCancel(args []string, out io.Writer) error {
-	positional, flagArgs := splitLeadingPositionals(args, 1)
 	fs := flag.NewFlagSet("run cancel", flag.ContinueOnError)
 	kernelURL := fs.String("kernel", envOrDefault("DURAGENT_KERNEL_URL", "http://localhost:8080"), "Kernel URL")
 	cascade := fs.Bool("cascade", false, "Cascade cancellation to all child runs")
 	reason := fs.String("reason", "canceled via duragentctl", "Cancellation reason")
-	if err := fs.Parse(flagArgs); err != nil {
+	positional, err := parseMixedArgs(fs, args)
+	if err != nil {
 		return err
 	}
-	positional = append(positional, fs.Args()...)
 	if len(positional) < 1 {
 		return fmt.Errorf("usage: duragentctl run cancel <run_id> [--cascade]")
 	}
@@ -338,16 +394,6 @@ func cmdRunCancel(args []string, out io.Writer) error {
 	return nil
 }
 
-// splitLeadingPositionals extracts up to maxPos leading non-flag arguments before flags begin.
-func splitLeadingPositionals(args []string, maxPos int) (pos []string, rest []string) {
-	i := 0
-	for i < len(args) && len(pos) < maxPos && !strings.HasPrefix(args[i], "-") {
-		pos = append(pos, args[i])
-		i++
-	}
-	return pos, args[i:]
-}
-
 func usageError() error {
 	return fmt.Errorf("%s", usageText())
 }
@@ -360,7 +406,7 @@ Commands:
   stats  [--kernel URL] [--json]
   run submit  <agent_type> [--input JSON] [--version v1] [--budget-usd 1.0] [--max-steps 100]
   run inspect <run_id> [--events]
-  run list    [--agent-type NAME] [--limit 25]
+  run list    [--status STATUS] [--agent-type NAME] [--limit 25]
   run signal  <run_id> <signal_name> [--payload JSON]
   run fork    <run_id> --from-seq N [--override-model M] [--override-prompt P] [--override-event seq=JSON]
   run cancel  <run_id> [--cascade] [--reason TEXT]`

@@ -39,6 +39,7 @@ sdk/python/dist/
 ui/node_modules/
 ui/dist/
 ui/.vite/
+*.tsbuildinfo
 npm-debug.log*
 pnpm-debug.log*
 

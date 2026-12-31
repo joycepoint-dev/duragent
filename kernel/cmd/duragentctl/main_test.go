@@ -69,10 +69,16 @@ func TestCLISubmitInspectSignalForkCancelStats(t *testing.T) {
 	}
 	runID := strings.TrimPrefix(strings.Fields(out)[0], "run_id=")
 
-	// 3. inspect --events
-	out = runCmd("run", "inspect", runID, "--events", "--kernel", ts.URL)
+	// 3. inspect --events (also verifies mixed flag ordering: --kernel URL before positional runID!)
+	out = runCmd("run", "inspect", "--kernel", ts.URL, runID, "--events")
 	if !strings.Contains(out, "cli_test_agent@v1") {
 		t.Fatalf("unexpected inspect output: %s", out)
+	}
+
+	// 3b. list --status QUEUED
+	out = runCmd("run", "list", "--status", "QUEUED", "--agent-type", "cli_test_agent", "--kernel", ts.URL)
+	if !strings.Contains(out, runID) {
+		t.Fatalf("expected runID in `run list --status QUEUED`, got: %s", out)
 	}
 
 	// 4. signal

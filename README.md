@@ -12,7 +12,7 @@ See [DESIGN.md](./DESIGN.md) for the architectural blueprint and [BENCHMARK.md](
 
 | OS Kernel Concept | Duragent Implementation | Production Guarantee |
 | :--- | :--- | :--- |
-| **Process (PCB)** | `agent_runs` + `workflow_version` pinning | 10,000+ zero-cost hibernating agents (`+0.03 MiB` RSS), safe hot upgrades |
+| **Process (PCB)** | `agent_runs` + `workflow_version` pinning | 10,000+ zero-cost hibernating agents (`+0.01 MiB` RSS), safe hot upgrades |
 | **Write-Ahead Log** | `run_events` (Append-Only WAL) | `kill -9` kernel & worker at any step with **0% duplicate execution** |
 | **Actor Mailbox** | `run_signals` + Timer Scanner | Sub-second human-in-the-loop approvals & timeouts (`ctx.wait_signal` / `ctx.sleep`) |
 | **2PC Side Effects** | `tool_outbox` (`INTENT → EXECUTING → COMMITTED`) | Deterministic `Idempotency-Key` + retries + compensation (**0.00% double charges**) |
@@ -55,8 +55,8 @@ flowchart TD
 
 Measured via [`chaos/run_chaos_benchmark.py`](./chaos/run_chaos_benchmark.py) (full table in [BENCHMARK.md](./BENCHMARK.md)):
 
-- **Zero-Cost Hibernation**: **10,000** `SUSPENDED` agents added only **`0.03 MiB`** (`17.42 → 17.45 MiB`) to `duragentd` RSS memory; signal wakeup P50 **`61.2 ms`** / P95 **`121.9 ms`**.
-- **Chaos Convergence**: **500 / 500 (100.0%)** active multi-step runs converged under **4 random worker hard-kills** (`SIGKILL` / `TerminateProcess`) with **0.00% duplicate side effects** (`500 / 500` exact payment ledger charges).
+- **Zero-Cost Hibernation**: **10,000** `SUSPENDED` agents added only **`0.01 MiB`** (`18.0 → 18.01 MiB`) to `duragentd` RSS memory; signal wakeup P50 **`43.7 ms`** / P95 **`69.9 ms`**.
+- **Chaos Convergence**: **500 / 500 (100.0%)** active multi-step runs converged under **7 random worker hard-kills** (`SIGKILL` / `TerminateProcess`, `2` expired leases reclaimed) with **0.00% duplicate side effects** (`500 / 500` exact payment ledger charges across `501` HTTP attempts with `1` `Idempotency-Key` dedup hit).
 - **LLM Prefix-Affinity**: **96.0%** KV-Cache hit rate (`1.44 ms` avg) vs **22.5%** random (`9.53 ms` avg) across 4 replicas.
 
 ---

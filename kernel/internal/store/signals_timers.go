@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -34,9 +35,12 @@ func scanRunSignal(row pgx.Row) (*RunSignal, error) {
 }
 
 // SuspendRun suspends a RUNNING agent for either ctx.sleep (waitingSignal=="")
-// or ctx.wait_signal (waitingSignal!=""). If a matching unconsumed signal is already
-// sitting in run_signals, it consumes it immediately inside the same transaction and
-// returns alreadySignaled=true without suspending.
+// or ctx.wait_signal (waitingSignal!="").
+//   - Locks ancestors top-down via lockRunHierarchyTx and checks budget/cancellation.
+//   - Checks (run_id, seq) WAL idempotency BEFORE touching run_signals so retries never double-consume.
+//   - If waiting for "child_completed:<id>" and that child is already terminal (e.g. after a Fork),
+//     synthesizes the SIGNAL_RECEIVED immediately to prevent cross-child Fork hangs.
+//   - Uses PostgreSQL NOW() for wake_at calculation to avoid clock skew.
 func (s *Store) SuspendRun(
 	ctx context.Context,
 	runID, workerID string,
@@ -44,12 +48,15 @@ func (s *Store) SuspendRun(
 	waitingSignal string,
 	timeoutMS int64,
 ) (*AgentRun, bool, *RunSignal, error) {
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return nil, false, nil, err
+	}
 	if seq <= 0 {
-		return nil, false, nil, fmt.Errorf("seq must be > 0")
+		return nil, false, nil, fmt.Errorf("%w: seq must be > 0", ErrInvalidInput)
 	}
 	waitingSignal = strings.TrimSpace(waitingSignal)
 	if waitingSignal == "" && timeoutMS <= 0 {
-		return nil, false, nil, fmt.Errorf("timeout_ms must be > 0 for sleep")
+		return nil, false, nil, fmt.Errorf("%w: timeout_ms must be > 0 for sleep", ErrInvalidInput)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -58,11 +65,12 @@ func (s *Store) SuspendRun(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, runID,
-	))
+	run, root, err := s.lockRunHierarchyTx(ctx, tx, runID)
 	if err != nil {
 		return nil, false, nil, err
+	}
+	if run.Status == StatusCanceled || root.Status == StatusCanceled {
+		return nil, false, nil, ErrRunCanceled
 	}
 	if run.Status != StatusRunning {
 		return nil, false, nil, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
@@ -70,8 +78,43 @@ func (s *Store) SuspendRun(
 	if workerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != workerID) {
 		return nil, false, nil, ErrLeaseLost
 	}
-	if seq > run.MaxSteps {
-		return nil, false, nil, fmt.Errorf("%w: seq=%d max=%d", ErrMaxStepsExceeded, seq, run.MaxSteps)
+
+	// Idempotency check BEFORE touching run_signals: if (run_id, seq) already committed, return cached signal.
+	existingEv, evErr := scanRunEvent(tx.QueryRow(ctx, `
+SELECT run_id::text, seq, event_type, step_name, idempotency_key,
+       payload, cost_usd::float8, prompt_tokens, completion_tokens, latency_ms, created_at
+FROM run_events
+WHERE run_id = $1::uuid AND seq = $2`, runID, seq))
+	if evErr == nil {
+		if existingEv.EventType == EventSignalReceived && existingEv.StepName == waitingSignal {
+			var env struct {
+				SignalID   string          `json:"signal_id"`
+				SignalName string          `json:"signal_name"`
+				Payload    json.RawMessage `json:"payload"`
+			}
+			_ = json.Unmarshal(existingEv.Payload, &env)
+			now := existingEv.CreatedAt
+			return run, true, &RunSignal{
+				SignalID:    env.SignalID,
+				TargetRunID: runID,
+				SignalName:  waitingSignal,
+				Payload:     env.Payload,
+				ConsumedAt:  &now,
+				CreatedAt:   now,
+			}, nil
+		}
+		return nil, false, nil, fmt.Errorf("%w: seq=%d already has (%s,%s)",
+			ErrNonDeterminism, seq, existingEv.EventType, existingEv.StepName)
+	} else if !errors.Is(evErr, ErrNotFound) {
+		return nil, false, nil, fmt.Errorf("check existing event before suspend: %w", evErr)
+	}
+
+	// Enforce shared root_run_id tree budget & step limits before suspending/consuming.
+	if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, seq, 0, false); breakerErr != nil {
+		if cErr := tx.Commit(ctx); cErr != nil {
+			return nil, false, nil, fmt.Errorf("commit suspend budget circuit breaker: %w", cErr)
+		}
+		return nil, false, nil, breakerErr
 	}
 
 	// If waiting for a signal, check mailbox first for any pre-arrived unconsumed signal.
@@ -84,11 +127,14 @@ ORDER BY created_at ASC
 FOR UPDATE SKIP LOCKED
 LIMIT 1`, runID, waitingSignal))
 		if err == nil {
-			now := time.Now().UTC()
-			if _, err := tx.Exec(ctx, `UPDATE run_signals SET consumed_at = $2 WHERE signal_id = $1::uuid`, sig.SignalID, now); err != nil {
+			var consumedAt time.Time
+			if err := tx.QueryRow(ctx,
+				`UPDATE run_signals SET consumed_at = NOW() WHERE signal_id = $1::uuid RETURNING consumed_at`,
+				sig.SignalID,
+			).Scan(&consumedAt); err != nil {
 				return nil, false, nil, fmt.Errorf("consume pending signal: %w", err)
 			}
-			sig.ConsumedAt = &now
+			sig.ConsumedAt = &consumedAt
 
 			evPayload, _ := json.Marshal(map[string]any{
 				"signal_id":   sig.SignalID,
@@ -120,29 +166,100 @@ RETURNING `+agentRunSelectCols, runID, seq))
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, false, nil, fmt.Errorf("query pending signal: %w", err)
 		}
+
+		// Cross-child Fork protection: if waiting for a child that is ALREADY terminal (e.g.
+		// spawned before ForkRun so its signal went to the source run's mailbox), synthesize
+		// the terminal signal immediately instead of hanging forever.
+		if strings.HasPrefix(waitingSignal, "child_completed:") {
+			childID := strings.TrimPrefix(waitingSignal, "child_completed:")
+			if _, parseErr := uuid.Parse(childID); parseErr == nil {
+				child, cErr := scanAgentRun(tx.QueryRow(ctx,
+					`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid`, childID))
+				if cErr == nil && (child.Status == StatusCompleted || child.Status == StatusFailed || child.Status == StatusCanceled) {
+					sigBodyMap := map[string]any{
+						"child_run_id": child.RunID,
+						"status":       child.Status,
+					}
+					if len(child.OutputPayload) > 0 && json.Valid(child.OutputPayload) {
+						sigBodyMap["output"] = json.RawMessage(child.OutputPayload)
+					}
+					if child.ErrorMessage != nil && *child.ErrorMessage != "" {
+						sigBodyMap["error"] = *child.ErrorMessage
+					}
+					sigPayload, _ := json.Marshal(sigBodyMap)
+					sigID := uuid.New().String()
+					evPayload, _ := json.Marshal(map[string]any{
+						"signal_id":   sigID,
+						"signal_name": waitingSignal,
+						"payload":     json.RawMessage(sigPayload),
+						"timed_out":   false,
+					})
+					idem := hashKey(fmt.Sprintf("%s:%d:signal:%s", runID, seq, sigID))
+					if _, err := tx.Exec(ctx, `
+INSERT INTO run_events (run_id, seq, event_type, step_name, idempotency_key, payload)
+VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb)`,
+						runID, seq, EventSignalReceived, waitingSignal, idem, string(evPayload),
+					); err != nil {
+						return nil, false, nil, fmt.Errorf("insert synthesized child SIGNAL_RECEIVED: %w", err)
+					}
+					updatedRun, err := scanAgentRun(tx.QueryRow(ctx, `
+UPDATE agent_runs
+SET current_seq = GREATEST(current_seq, $2), updated_at = NOW()
+WHERE run_id = $1::uuid
+RETURNING `+agentRunSelectCols, runID, seq))
+					if err != nil {
+						return nil, false, nil, err
+					}
+					if err := tx.Commit(ctx); err != nil {
+						return nil, false, nil, err
+					}
+					now := time.Now().UTC()
+					return updatedRun, true, &RunSignal{
+						SignalID:    sigID,
+						TargetRunID: runID,
+						SignalName:  waitingSignal,
+						Payload:     sigPayload,
+						ConsumedAt:  &now,
+						CreatedAt:   now,
+					}, nil
+				}
+			}
+		}
 	}
 
 	var wsArg any
 	if waitingSignal != "" {
 		wsArg = waitingSignal
 	}
-	var wakeArg any
-	if timeoutMS > 0 {
-		wakeArg = time.Now().UTC().Add(time.Duration(timeoutMS) * time.Millisecond)
-	}
 
-	suspended, err := scanAgentRun(tx.QueryRow(ctx, `
+	var suspended *AgentRun
+	if timeoutMS > 0 {
+		suspended, err = scanAgentRun(tx.QueryRow(ctx, `
 UPDATE agent_runs
 SET status = $2,
     waiting_signal = $3,
-    wake_at = $4,
+    wake_at = NOW() + ($4 * INTERVAL '1 millisecond'),
     lease_owner = NULL,
     lease_expires_at = NULL,
     updated_at = NOW()
 WHERE run_id = $1::uuid
 RETURNING `+agentRunSelectCols,
-		runID, StatusSuspended, wsArg, wakeArg,
-	))
+			runID, StatusSuspended, wsArg, timeoutMS,
+		))
+	} else {
+		suspended, err = scanAgentRun(tx.QueryRow(ctx, `
+UPDATE agent_runs
+SET status = $2,
+    waiting_signal = $3,
+    wake_at = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = NOW()
+WHERE run_id = $1::uuid
+RETURNING `+agentRunSelectCols,
+			runID, StatusSuspended, wsArg,
+		))
+	}
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("suspend run: %w", err)
 	}
@@ -157,15 +274,18 @@ RETURNING `+agentRunSelectCols,
 // SUSPENDED waiting on signalName, it consumes the signal, appends SIGNAL_RECEIVED, and
 // atomically transitions the run back to QUEUED.
 func (s *Store) SendSignal(ctx context.Context, targetRunID, signalName string, payload json.RawMessage) (*RunSignal, bool, error) {
+	if err := validateUUID(targetRunID, "target_run_id"); err != nil {
+		return nil, false, err
+	}
 	signalName = strings.TrimSpace(signalName)
 	if signalName == "" {
-		return nil, false, fmt.Errorf("signal_name is required")
+		return nil, false, fmt.Errorf("%w: signal_name is required", ErrInvalidInput)
 	}
 	if len(payload) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
 	if !json.Valid(payload) {
-		return nil, false, fmt.Errorf("signal payload must be valid JSON")
+		return nil, false, fmt.Errorf("%w: signal payload must be valid JSON", ErrInvalidInput)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -174,9 +294,7 @@ func (s *Store) SendSignal(ctx context.Context, targetRunID, signalName string, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, targetRunID,
-	))
+	run, _, err := s.lockRunHierarchyTx(ctx, tx, targetRunID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -187,17 +305,22 @@ func (s *Store) SendSignal(ctx context.Context, targetRunID, signalName string, 
 	sigID := uuid.New().String()
 	shouldWake := run.Status == StatusSuspended && run.WaitingSignal != nil && *run.WaitingSignal == signalName
 
-	var consumedArg any
+	var sig *RunSignal
 	if shouldWake {
-		consumedArg = time.Now().UTC()
-	}
-
-	sig, err := scanRunSignal(tx.QueryRow(ctx, `
+		sig, err = scanRunSignal(tx.QueryRow(ctx, `
 INSERT INTO run_signals (signal_id, target_run_id, signal_name, payload, consumed_at)
-VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, $5)
+VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, NOW())
 RETURNING signal_id::text, target_run_id::text, signal_name, payload, consumed_at, created_at`,
-		sigID, targetRunID, signalName, string(payload), consumedArg,
-	))
+			sigID, targetRunID, signalName, string(payload),
+		))
+	} else {
+		sig, err = scanRunSignal(tx.QueryRow(ctx, `
+INSERT INTO run_signals (signal_id, target_run_id, signal_name, payload, consumed_at)
+VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, NULL)
+RETURNING signal_id::text, target_run_id::text, signal_name, payload, consumed_at, created_at`,
+			sigID, targetRunID, signalName, string(payload),
+		))
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("insert run_signal: %w", err)
 	}
@@ -267,7 +390,8 @@ WHERE r.run_id = expired.run_id`, batchSize)
 }
 
 // WakeExpiredTimers scans SUSPENDED runs whose wake_at <= NOW(), appends TIMER_FIRED,
-// and transitions them back to QUEUED inside a single ACID transaction.
+// and transitions them back to QUEUED. Each run is isolated with a SQL SAVEPOINT so
+// a single poison-pill row can never block or roll back healthy timers in the batch.
 func (s *Store) WakeExpiredTimers(ctx context.Context, batchSize int) (int, error) {
 	if batchSize <= 0 {
 		batchSize = 100
@@ -312,29 +436,46 @@ LIMIT $1`, batchSize)
 		return 0, nil
 	}
 
-	for _, d := range due {
+	woken := 0
+	for i, d := range due {
+		spName := fmt.Sprintf("sp_timer_%d", i)
+		if _, err := tx.Exec(ctx, "SAVEPOINT "+spName); err != nil {
+			return 0, fmt.Errorf("create savepoint %s: %w", spName, err)
+		}
+
 		nextSeq := d.currentSeq + 1
 		stepName := "sleep"
-		timedOut := false
 		payloadMap := map[string]any{"timed_out": false}
 		if d.waitingSignal != nil && *d.waitingSignal != "" {
 			stepName = *d.waitingSignal
-			timedOut = true
 			payloadMap["waiting_signal"] = stepName
-			payloadMap["timed_out"] = timedOut
+			payloadMap["timed_out"] = true
 		}
 		payloadBytes, _ := json.Marshal(payloadMap)
 		idem := hashKey(fmt.Sprintf("%s:%d:timer:%s", d.runID, nextSeq, stepName))
 
-		if _, err := tx.Exec(ctx, `
+		_, insertErr := tx.Exec(ctx, `
 INSERT INTO run_events (run_id, seq, event_type, step_name, idempotency_key, payload)
 VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb)`,
 			d.runID, nextSeq, EventTimerFired, stepName, idem, string(payloadBytes),
-		); err != nil {
-			return 0, fmt.Errorf("insert TIMER_FIRED for %s: %w", d.runID, err)
+		)
+		if insertErr != nil {
+			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+spName)
+			_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+spName)
+			// Quarantine poison-pill timer so it doesn't block subsequent healthy timers.
+			slog.Warn("quarantining poison-pill timer run", "run_id", d.runID, "error", insertErr)
+			_, _ = tx.Exec(ctx, `
+UPDATE agent_runs
+SET status = $2,
+    error_message = $3,
+    waiting_signal = NULL,
+    wake_at = NULL,
+    updated_at = NOW()
+WHERE run_id = $1::uuid`, d.runID, StatusFailed, "timer wake conflict: "+insertErr.Error())
+			continue
 		}
 
-		if _, err := tx.Exec(ctx, `
+		if _, updErr := tx.Exec(ctx, `
 UPDATE agent_runs
 SET status = $2,
     current_seq = $3,
@@ -343,15 +484,23 @@ SET status = $2,
     updated_at = NOW()
 WHERE run_id = $1::uuid`,
 			d.runID, StatusQueued, nextSeq,
-		); err != nil {
-			return 0, fmt.Errorf("wake run %s after timer: %w", d.runID, err)
+		); updErr != nil {
+			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+spName)
+			_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+spName)
+			slog.Warn("failed to update timer run", "run_id", d.runID, "error", updErr)
+			continue
 		}
+
+		if _, relErr := tx.Exec(ctx, "RELEASE SAVEPOINT "+spName); relErr != nil {
+			return 0, fmt.Errorf("release savepoint %s: %w", spName, relErr)
+		}
+		woken++
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit wake timers: %w", err)
 	}
-	return len(due), nil
+	return woken, nil
 }
 
 func hashKey(raw string) string {

@@ -12,40 +12,70 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// lockRunAndRootTx locks the root run first (to prevent deadlocks between parent/child)
-// and then locks the target run.
-func (s *Store) lockRunAndRootTx(ctx context.Context, tx pgx.Tx, runID string) (*AgentRun, *AgentRun, error) {
-	var rootRunID string
-	err := tx.QueryRow(ctx, `SELECT root_run_id::text FROM agent_runs WHERE run_id = $1::uuid`, runID).Scan(&rootRunID)
+// lockRunHierarchyTx locks the entire ancestor chain of runID strictly top-down
+// (root -> ... -> parent -> runID) with FOR UPDATE. Because EVERY write operation
+// (AppendEvent, CompleteRun, FailRun, CancelRun, SpawnChild, Outbox, SuspendRun)
+// follows top-down ancestor ordering, AB-BA deadlocks between parent and child
+// transactions are mathematically prevented.
+func (s *Store) lockRunHierarchyTx(ctx context.Context, tx pgx.Tx, runID string) (target *AgentRun, root *AgentRun, err error) {
+	rows, err := tx.Query(ctx, `
+WITH RECURSIVE chain AS (
+    SELECT run_id, parent_run_id, 0 AS dist
+    FROM agent_runs
+    WHERE run_id = $1::uuid
+    UNION ALL
+    SELECT p.run_id, p.parent_run_id, c.dist + 1
+    FROM agent_runs p
+    JOIN chain c ON p.run_id = c.parent_run_id
+    WHERE c.dist < 128
+)
+SELECT run_id::text
+FROM chain
+ORDER BY dist DESC`, runID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil, ErrNotFound
+		return nil, nil, fmt.Errorf("resolve ancestor chain: %w", err)
+	}
+	var orderedIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, nil, err
 		}
-		return nil, nil, fmt.Errorf("lookup root_run_id: %w", err)
+		orderedIDs = append(orderedIDs, id)
 	}
-
-	root, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, rootRunID,
-	))
-	if err != nil {
+	rows.Close()
+	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	if rootRunID == runID {
-		return root, root, nil
+	if len(orderedIDs) == 0 {
+		return nil, nil, ErrNotFound
 	}
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, runID,
-	))
-	if err != nil {
-		return nil, nil, err
+	for i, id := range orderedIDs {
+		r, err := scanAgentRun(tx.QueryRow(ctx,
+			`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, id,
+		))
+		if err != nil {
+			return nil, nil, err
+		}
+		if i == 0 {
+			root = r
+		}
+		if id == runID {
+			target = r
+		}
 	}
-	return run, root, nil
+	if target == nil || root == nil {
+		return nil, nil, ErrNotFound
+	}
+	return target, root, nil
 }
 
-// enforceTreeBudgetTx checks USD budget and step limits across the entire root_run_id tree.
-// If a limit is breached, it cascade-cancels all non-terminal runs in the tree inside tx
-// and returns ErrBudgetExceeded or ErrMaxStepsExceeded. Caller MUST commit tx on breach!
+// enforceTreeBudgetTx checks USD budget (including inherited fork prefix cost) and step limits
+// across the entire root_run_id tree. If a limit is breached, it cascade-cancels all non-terminal
+// runs in the tree inside tx and returns ErrBudgetExceeded or ErrMaxStepsExceeded.
+// Caller MUST commit tx on breach!
 func (s *Store) enforceTreeBudgetTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -57,7 +87,7 @@ func (s *Store) enforceTreeBudgetTx(
 	var treeBudgetUsed float64
 	var treeRunCount int32
 	if err := tx.QueryRow(ctx, `
-SELECT COALESCE(SUM(budget_usd_used), 0)::float8, COUNT(*)::int
+SELECT COALESCE(SUM(budget_usd_used + inherited_budget_usd), 0)::float8, COUNT(*)::int
 FROM agent_runs
 WHERE root_run_id = $1::uuid`, root.RunID).Scan(&treeBudgetUsed, &treeRunCount); err != nil {
 		return fmt.Errorf("sum tree budget: %w", err)
@@ -75,7 +105,6 @@ WHERE ar.root_run_id = $1::uuid
 		return fmt.Errorf("count tree steps: %w", err)
 	}
 
-	// Budget check: exact breach on incoming cost or already exhausted before new work.
 	budgetExceeded := (incomingCost > 0 && treeBudgetUsed+incomingCost > root.BudgetUSDLimit+1e-9) ||
 		(incomingCost == 0 && treeBudgetUsed >= root.BudgetUSDLimit-1e-9)
 	if budgetExceeded {
@@ -89,7 +118,6 @@ WHERE ar.root_run_id = $1::uuid
 
 	projectedSteps := treeStepEvents + 1
 	if isSpawn {
-		// Include spawned child count so runaway recursive spawning trips max_steps immediately.
 		projectedSteps = max(projectedSteps, treeRunCount+1)
 	}
 	if incomingSeq > root.MaxSteps || projectedSteps > root.MaxSteps {
@@ -104,7 +132,28 @@ WHERE ar.root_run_id = $1::uuid
 	return nil
 }
 
+// checkPostSpendBudgetTx checks whether an already-recorded external spend pushed the tree over budget.
+func (s *Store) checkPostSpendBudgetTx(ctx context.Context, tx pgx.Tx, root *AgentRun) error {
+	var treeBudgetUsed float64
+	if err := tx.QueryRow(ctx, `
+SELECT COALESCE(SUM(budget_usd_used + inherited_budget_usd), 0)::float8
+FROM agent_runs
+WHERE root_run_id = $1::uuid`, root.RunID).Scan(&treeBudgetUsed); err != nil {
+		return fmt.Errorf("sum tree budget post-spend: %w", err)
+	}
+	if treeBudgetUsed > root.BudgetUSDLimit+1e-9 {
+		reason := fmt.Sprintf("shared tree budget exceeded after spend: used=%.6f > limit=%.6f",
+			treeBudgetUsed, root.BudgetUSDLimit)
+		if _, err := s.cascadeCancelTreeTx(ctx, tx, root.RunID, reason); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s", ErrBudgetExceeded, reason)
+	}
+	return nil
+}
+
 // cascadeCancelTreeTx cancels all non-terminal runs belonging to rootRunID inside tx.
+// Caller must already hold root lock (or top-down locks).
 func (s *Store) cascadeCancelTreeTx(ctx context.Context, tx pgx.Tx, rootRunID, reason string) (int32, error) {
 	rows, err := tx.Query(ctx, `
 SELECT run_id::text, current_seq
@@ -167,6 +216,7 @@ WHERE run_id = $1::uuid`,
 
 // notifyParentChildTerminalTx delivers a "child_completed:<childRunID>" signal to the parent
 // and wakes the parent if it is SUSPENDED waiting on that child.
+// Caller MUST already hold the parent lock via lockRunHierarchyTx to guarantee deadlock freedom.
 func (s *Store) notifyParentChildTerminalTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -175,7 +225,7 @@ func (s *Store) notifyParentChildTerminalTx(
 	errorMsg string,
 ) error {
 	parent, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, parentRunID,
+		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid`, parentRunID,
 	))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -249,11 +299,14 @@ WHERE run_id = $1::uuid`,
 
 // SpawnChild creates a child AgentRun sharing root_run_id and records CHILD_SPAWNED on parent.
 func (s *Store) SpawnChild(ctx context.Context, params SpawnChildParams) (*AgentRun, *RunEvent, error) {
+	if err := validateUUID(params.ParentRunID, "parent_run_id"); err != nil {
+		return nil, nil, err
+	}
 	if params.Seq <= 0 {
-		return nil, nil, fmt.Errorf("seq must be > 0")
+		return nil, nil, fmt.Errorf("%w: seq must be > 0", ErrInvalidInput)
 	}
 	if strings.TrimSpace(params.ChildAgentType) == "" {
-		return nil, nil, fmt.Errorf("child_agent_type is required")
+		return nil, nil, fmt.Errorf("%w: child_agent_type is required", ErrInvalidInput)
 	}
 	version := params.WorkflowVersion
 	if version == "" {
@@ -264,7 +317,7 @@ func (s *Store) SpawnChild(ctx context.Context, params SpawnChildParams) (*Agent
 		inputPayload = json.RawMessage(`{}`)
 	}
 	if !json.Valid(inputPayload) {
-		return nil, nil, fmt.Errorf("child input_payload must be valid JSON")
+		return nil, nil, fmt.Errorf("%w: child input_payload must be valid JSON", ErrInvalidInput)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -273,15 +326,21 @@ func (s *Store) SpawnChild(ctx context.Context, params SpawnChildParams) (*Agent
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	parent, root, err := s.lockRunAndRootTx(ctx, tx, params.ParentRunID)
+	parent, root, err := s.lockRunHierarchyTx(ctx, tx, params.ParentRunID)
 	if err != nil {
 		return nil, nil, err
 	}
 	if parent.Status == StatusCanceled || root.Status == StatusCanceled {
 		return nil, nil, ErrRunCanceled
 	}
+	if parent.Status != StatusRunning {
+		return nil, nil, fmt.Errorf("%w: parent status=%s", ErrInvalidState, parent.Status)
+	}
+	if params.WorkerID != "" && (parent.LeaseOwner == nil || *parent.LeaseOwner != params.WorkerID) {
+		return nil, nil, ErrLeaseLost
+	}
 
-	// Idempotency: if parent already spawned at (parent_run_id, seq), return existing child & event.
+	// Lease verified; check idempotency at (parent_run_id, seq).
 	existingEv, err := scanRunEvent(tx.QueryRow(ctx, `
 SELECT run_id::text, seq, event_type, step_name, idempotency_key,
        payload, cost_usd::float8, prompt_tokens, completion_tokens, latency_ms, created_at
@@ -306,13 +365,6 @@ WHERE run_id = $1::uuid AND seq = $2`, params.ParentRunID, params.Seq))
 		return nil, existingEv, nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, nil, fmt.Errorf("check existing spawn event: %w", err)
-	}
-
-	if parent.Status != StatusRunning {
-		return nil, nil, fmt.Errorf("%w: parent status=%s", ErrInvalidState, parent.Status)
-	}
-	if params.WorkerID != "" && (parent.LeaseOwner == nil || *parent.LeaseOwner != params.WorkerID) {
-		return nil, nil, ErrLeaseLost
 	}
 
 	// Shared tree budget & max_steps circuit breaker!
@@ -372,7 +424,12 @@ WHERE run_id = $1::uuid`, parent.RunID, params.Seq); err != nil {
 }
 
 // CancelRun cancels a single run or cascades cancellation across its entire descendant subtree.
+// Locks ancestors top-down first to prevent AB-BA deadlocks, and only notifies target's parent
+// when target itself actually transitioned to CANCELED.
 func (s *Store) CancelRun(ctx context.Context, runID string, cascade bool, reason string) (int32, error) {
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return 0, err
+	}
 	if strings.TrimSpace(reason) == "" {
 		reason = "canceled by request"
 	}
@@ -383,9 +440,8 @@ func (s *Store) CancelRun(ctx context.Context, runID string, cascade bool, reaso
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	target, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, runID,
-	))
+	// Lock ancestor chain top-down (root -> ... -> parent -> target) first!
+	target, _, err := s.lockRunHierarchyTx(ctx, tx, runID)
 	if err != nil {
 		return 0, err
 	}
@@ -434,6 +490,7 @@ FOR UPDATE OF ar`, runID)
 
 	payload, _ := json.Marshal(map[string]string{"reason": reason})
 	var canceled int32
+	targetCanceled := false
 	for _, it := range items {
 		nextSeq := it.seq + 1
 		if _, err := tx.Exec(ctx, `
@@ -458,10 +515,14 @@ WHERE run_id = $1::uuid`,
 		); err != nil {
 			return canceled, fmt.Errorf("mark run canceled %s: %w", it.id, err)
 		}
+		if it.id == target.RunID {
+			targetCanceled = true
+		}
 		canceled++
 	}
 
-	if canceled > 0 && target.ParentRunID != nil {
+	// Only notify parent when target itself transitioned from non-terminal to CANCELED!
+	if targetCanceled && target.ParentRunID != nil {
 		if err := s.notifyParentChildTerminalTx(ctx, tx, *target.ParentRunID, target.RunID, StatusCanceled, nil, reason); err != nil {
 			return canceled, err
 		}
@@ -475,6 +536,9 @@ WHERE run_id = $1::uuid`,
 
 // ListTreeRuns returns all runs sharing the same root_run_id ordered by creation time.
 func (s *Store) ListTreeRuns(ctx context.Context, rootRunID string) ([]AgentRun, error) {
+	if err := validateUUID(rootRunID, "root_run_id"); err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE root_run_id = $1::uuid ORDER BY created_at ASC`,
 		rootRunID,
@@ -484,7 +548,7 @@ func (s *Store) ListTreeRuns(ctx context.Context, rootRunID string) ([]AgentRun,
 	}
 	defer rows.Close()
 
-	var runs []AgentRun
+	runs := make([]AgentRun, 0)
 	for rows.Next() {
 		r, err := scanAgentRun(rows)
 		if err != nil {

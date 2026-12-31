@@ -59,7 +59,7 @@ func (s *Scheduler) TimersFiredTotal() int64 {
 }
 
 // Start launches the reclaimer and timer scanner goroutines until ctx is canceled.
-// It returns a wait function that blocks until all background loops have stopped.
+// It performs an immediate startup pass and drains full batches back-to-back to prevent backlog starvation.
 func (s *Scheduler) Start(ctx context.Context) func() {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -76,7 +76,27 @@ func (s *Scheduler) Start(ctx context.Context) func() {
 	return wg.Wait
 }
 
+func (s *Scheduler) drainReclaimer(ctx context.Context) {
+	for ctx.Err() == nil {
+		n, err := s.store.ReclaimExpiredLeases(ctx, s.cfg.BatchSize)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.logger.Warn("lease reclaim failed", "error", err)
+			}
+			return
+		}
+		if n > 0 {
+			s.reclaimedTotal.Add(int64(n))
+			s.logger.Info("reclaimed expired worker leases", "count", n)
+		}
+		if n < s.cfg.BatchSize {
+			return
+		}
+	}
+}
+
 func (s *Scheduler) runReclaimer(ctx context.Context) {
+	s.drainReclaimer(ctx)
 	ticker := time.NewTicker(s.cfg.ReclaimInterval)
 	defer ticker.Stop()
 
@@ -85,22 +105,32 @@ func (s *Scheduler) runReclaimer(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n, err := s.store.ReclaimExpiredLeases(ctx, s.cfg.BatchSize)
-			if err != nil {
-				if ctx.Err() == nil {
-					s.logger.Warn("lease reclaim failed", "error", err)
-				}
-				continue
+			s.drainReclaimer(ctx)
+		}
+	}
+}
+
+func (s *Scheduler) drainTimers(ctx context.Context) {
+	for ctx.Err() == nil {
+		n, err := s.store.WakeExpiredTimers(ctx, s.cfg.BatchSize)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.logger.Warn("timer scan failed", "error", err)
 			}
-			if n > 0 {
-				s.reclaimedTotal.Add(int64(n))
-				s.logger.Info("reclaimed expired worker leases", "count", n)
-			}
+			return
+		}
+		if n > 0 {
+			s.timersFiredTotal.Add(int64(n))
+			s.logger.Info("woke expired suspended runs", "count", n)
+		}
+		if n < s.cfg.BatchSize {
+			return
 		}
 	}
 }
 
 func (s *Scheduler) runTimerScanner(ctx context.Context) {
+	s.drainTimers(ctx)
 	ticker := time.NewTicker(s.cfg.TimerInterval)
 	defer ticker.Stop()
 
@@ -109,17 +139,7 @@ func (s *Scheduler) runTimerScanner(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n, err := s.store.WakeExpiredTimers(ctx, s.cfg.BatchSize)
-			if err != nil {
-				if ctx.Err() == nil {
-					s.logger.Warn("timer scan failed", "error", err)
-				}
-				continue
-			}
-			if n > 0 {
-				s.timersFiredTotal.Add(int64(n))
-				s.logger.Info("woke expired suspended runs", "count", n)
-			}
+			s.drainTimers(ctx)
 		}
 	}
 }

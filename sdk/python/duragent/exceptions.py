@@ -24,11 +24,23 @@ class VersionMismatchError(DuragentError):
 
 
 class RunCanceledError(DuragentError):
-    """Raised when a run or its parent tree has been canceled."""
+    """Raised ONLY when the current run itself has been canceled by the kernel."""
+
+
+class LeaseLostError(DuragentError):
+    """Raised when the worker loses its active lease on the current run."""
+
+
+class TransientKernelError(DuragentError):
+    """Raised on transient kernel/upstream unavailability (run should be retried, not failed)."""
 
 
 class ChildRunError(DuragentError):
-    """Raised when a spawned child agent terminates in FAILED state."""
+    """Raised when a spawned child agent terminates unsuccessfully."""
+
+
+class ChildCanceledError(ChildRunError):
+    """Raised when a spawned child agent was canceled (distinct from RunCanceledError)."""
 
 
 class SuspendSignal(BaseException):

@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Store provides transactional PostgreSQL access to agent_runs and run_events.
+// Store provides transactional PostgreSQL access to agent_runs, run_events, run_signals, and tool_outbox.
 type Store struct {
 	pool *pgxpool.Pool
 }
@@ -45,6 +45,7 @@ const agentRunSelectCols = `
 	max_steps,
 	budget_usd_limit::float8,
 	budget_usd_used::float8,
+	inherited_budget_usd::float8,
 	waiting_signal,
 	wake_at,
 	lease_owner,
@@ -73,6 +74,7 @@ func scanAgentRun(row pgx.Row) (*AgentRun, error) {
 		&r.MaxSteps,
 		&r.BudgetUSDLimit,
 		&r.BudgetUSDUsed,
+		&r.InheritedBudgetUSD,
 		&r.WaitingSignal,
 		&r.WakeAt,
 		&r.LeaseOwner,
@@ -115,10 +117,17 @@ func scanRunEvent(row pgx.Row) (*RunEvent, error) {
 	return &e, nil
 }
 
+func validateUUID(id, field string) error {
+	if _, err := uuid.Parse(id); err != nil {
+		return fmt.Errorf("%w: %s must be a valid UUID", ErrInvalidInput, field)
+	}
+	return nil
+}
+
 // SubmitRun creates a new QUEUED agent run.
 func (s *Store) SubmitRun(ctx context.Context, params SubmitRunParams) (*AgentRun, error) {
 	if strings.TrimSpace(params.AgentType) == "" {
-		return nil, fmt.Errorf("agent_type is required")
+		return nil, fmt.Errorf("%w: agent_type is required", ErrInvalidInput)
 	}
 	version := params.WorkflowVersion
 	if version == "" {
@@ -141,7 +150,7 @@ func (s *Store) SubmitRun(ctx context.Context, params SubmitRunParams) (*AgentRu
 		inputPayload = json.RawMessage(`{}`)
 	}
 	if !json.Valid(inputPayload) {
-		return nil, fmt.Errorf("input_payload must be valid JSON")
+		return nil, fmt.Errorf("%w: input_payload must be valid JSON", ErrInvalidInput)
 	}
 
 	runID := uuid.New().String()
@@ -154,6 +163,9 @@ func (s *Store) SubmitRun(ctx context.Context, params SubmitRunParams) (*AgentRu
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if params.ParentRunID != nil && *params.ParentRunID != "" {
+		if err := validateUUID(*params.ParentRunID, "parent_run_id"); err != nil {
+			return nil, err
+		}
 		err = tx.QueryRow(ctx, `SELECT root_run_id::text FROM agent_runs WHERE run_id = $1::uuid`, *params.ParentRunID).Scan(&rootRunID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -192,9 +204,21 @@ RETURNING ` + agentRunSelectCols
 	return run, nil
 }
 
-// GetRun returns a single AgentRun and optionally all of its ordered events.
+// GetRun returns a consistent REPEATABLE READ snapshot of an AgentRun and optionally its ordered events.
 func (s *Store) GetRun(ctx context.Context, runID string, includeEvents bool) (*AgentRun, []RunEvent, error) {
-	run, err := scanAgentRun(s.pool.QueryRow(ctx,
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return nil, nil, err
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	run, err := scanAgentRun(tx.QueryRow(ctx,
 		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid`, runID,
 	))
 	if err != nil {
@@ -203,7 +227,7 @@ func (s *Store) GetRun(ctx context.Context, runID string, includeEvents bool) (*
 	if !includeEvents {
 		return run, nil, nil
 	}
-	events, err := s.listEvents(ctx, s.pool, runID)
+	events, err := s.listEvents(ctx, tx, runID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -213,8 +237,10 @@ func (s *Store) GetRun(ctx context.Context, runID string, includeEvents bool) (*
 // ListRuns lists runs with optional status and agent_type filters.
 func (s *Store) ListRuns(ctx context.Context, filter ListRunsFilter) ([]AgentRun, error) {
 	limit := filter.Limit
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
 		limit = 50
+	} else if limit > 200 {
+		limit = 200
 	}
 	offset := filter.Offset
 	if offset < 0 {
@@ -253,7 +279,7 @@ func (s *Store) ListRuns(ctx context.Context, filter ListRunsFilter) ([]AgentRun
 	}
 	defer rows.Close()
 
-	var runs []AgentRun
+	runs := make([]AgentRun, 0)
 	for rows.Next() {
 		r, err := scanAgentRun(rows)
 		if err != nil {
@@ -264,14 +290,14 @@ func (s *Store) ListRuns(ctx context.Context, filter ListRunsFilter) ([]AgentRun
 	return runs, rows.Err()
 }
 
-// PollTask claims the highest-priority runnable task matching agentTypes.
+// PollTask claims the highest-priority QUEUED task matching agentTypes.
 func (s *Store) PollTask(ctx context.Context, workerID string, agentTypes []string, leaseSeconds int32) (*AgentRun, []RunEvent, error) {
 	return s.PollTaskWithVersions(ctx, workerID, agentTypes, nil, leaseSeconds)
 }
 
-// PollTaskWithVersions claims the highest-priority runnable task (QUEUED or expired RUNNING lease)
-// using FOR UPDATE SKIP LOCKED. When agentVersions (e.g. "refund_agent@v1") is provided, it
-// enforces workflow_version pinning so workers never claim incompatible versions.
+// PollTaskWithVersions claims the highest-priority QUEUED task using FOR UPDATE SKIP LOCKED
+// backed by the partial index idx_agent_runs_poll_ver, using database NOW() for lease expiry.
+// Requires at least one agentType or agentVersion to prevent unconfigured workers from stealing arbitrary tasks.
 func (s *Store) PollTaskWithVersions(
 	ctx context.Context,
 	workerID string,
@@ -280,7 +306,10 @@ func (s *Store) PollTaskWithVersions(
 	leaseSeconds int32,
 ) (*AgentRun, []RunEvent, error) {
 	if strings.TrimSpace(workerID) == "" {
-		return nil, nil, fmt.Errorf("worker_id is required")
+		return nil, nil, fmt.Errorf("%w: worker_id is required", ErrInvalidInput)
+	}
+	if len(agentTypes) == 0 && len(agentVersions) == 0 {
+		return nil, nil, fmt.Errorf("%w: at least one agent_type or agent_version is required", ErrInvalidInput)
 	}
 	if leaseSeconds <= 0 {
 		leaseSeconds = 30
@@ -294,35 +323,37 @@ func (s *Store) PollTaskWithVersions(
 
 	var query string
 	var args []any
-	switch {
-	case len(agentVersions) > 0:
+	if len(agentVersions) > 0 {
+		types := make([]string, 0, len(agentVersions))
+		versions := make([]string, 0, len(agentVersions))
+		for _, av := range agentVersions {
+			aType, aVer, ok := strings.Cut(av, "@")
+			if !ok || strings.TrimSpace(aType) == "" || strings.TrimSpace(aVer) == "" {
+				return nil, nil, fmt.Errorf("%w: invalid agent_version %q (expected name@version)", ErrInvalidInput, av)
+			}
+			types = append(types, aType)
+			versions = append(versions, aVer)
+		}
 		query = `
-SELECT run_id::text
-FROM agent_runs
-WHERE (status = 'QUEUED' OR (status = 'RUNNING' AND lease_expires_at <= NOW()))
-  AND (agent_type || '@' || workflow_version) = ANY($1::text[])
-ORDER BY priority DESC, created_at ASC
-FOR UPDATE SKIP LOCKED
+SELECT r.run_id::text
+FROM agent_runs r
+JOIN UNNEST($1::text[], $2::text[]) AS f(agent_type, workflow_version)
+  ON r.agent_type = f.agent_type AND r.workflow_version = f.workflow_version
+WHERE r.status = 'QUEUED'
+ORDER BY r.priority DESC, r.created_at ASC
+FOR UPDATE OF r SKIP LOCKED
 LIMIT 1`
-		args = []any{agentVersions}
-	case len(agentTypes) > 0:
+		args = []any{types, versions}
+	} else {
 		query = `
 SELECT run_id::text
 FROM agent_runs
-WHERE (status = 'QUEUED' OR (status = 'RUNNING' AND lease_expires_at <= NOW()))
+WHERE status = 'QUEUED'
   AND agent_type = ANY($1::text[])
 ORDER BY priority DESC, created_at ASC
 FOR UPDATE SKIP LOCKED
 LIMIT 1`
 		args = []any{agentTypes}
-	default:
-		query = `
-SELECT run_id::text
-FROM agent_runs
-WHERE (status = 'QUEUED' OR (status = 'RUNNING' AND lease_expires_at <= NOW()))
-ORDER BY priority DESC, created_at ASC
-FOR UPDATE SKIP LOCKED
-LIMIT 1`
 	}
 
 	var runID string
@@ -334,17 +365,16 @@ LIMIT 1`
 		return nil, nil, fmt.Errorf("select runnable task: %w", err)
 	}
 
-	leaseExpiry := time.Now().UTC().Add(time.Duration(leaseSeconds) * time.Second)
 	updateQuery := `
 UPDATE agent_runs
 SET status = $2,
     lease_owner = $3,
-    lease_expires_at = $4,
+    lease_expires_at = NOW() + ($4 * INTERVAL '1 second'),
     updated_at = NOW()
 WHERE run_id = $1::uuid
 RETURNING ` + agentRunSelectCols
 
-	run, err := scanAgentRun(tx.QueryRow(ctx, updateQuery, runID, StatusRunning, workerID, leaseExpiry))
+	run, err := scanAgentRun(tx.QueryRow(ctx, updateQuery, runID, StatusRunning, workerID, leaseSeconds))
 	if err != nil {
 		return nil, nil, fmt.Errorf("claim task lease: %w", err)
 	}
@@ -360,26 +390,36 @@ RETURNING ` + agentRunSelectCols
 	return run, events, nil
 }
 
-// HeartbeatTask extends the lease of a RUNNING task owned by workerID.
+// HeartbeatTask extends the lease of a RUNNING task owned by workerID using PostgreSQL NOW().
 func (s *Store) HeartbeatTask(ctx context.Context, runID, workerID string, leaseSeconds int32) (bool, time.Time, error) {
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return false, time.Time{}, err
+	}
 	if leaseSeconds <= 0 {
 		leaseSeconds = 30
 	}
-	newExpiry := time.Now().UTC().Add(time.Duration(leaseSeconds) * time.Second)
-	tag, err := s.pool.Exec(ctx, `
+	var expiry time.Time
+	err := s.pool.QueryRow(ctx, `
 UPDATE agent_runs
-SET lease_expires_at = $3, updated_at = NOW()
-WHERE run_id = $1::uuid AND status = 'RUNNING' AND lease_owner = $2`,
-		runID, workerID, newExpiry,
-	)
+SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'), updated_at = NOW()
+WHERE run_id = $1::uuid AND status = 'RUNNING' AND lease_owner = $2
+RETURNING lease_expires_at`,
+		runID, workerID, leaseSeconds,
+	).Scan(&expiry)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, time.Time{}, nil
+		}
 		return false, time.Time{}, fmt.Errorf("heartbeat task: %w", err)
 	}
-	return tag.RowsAffected() == 1, newExpiry, nil
+	return true, expiry, nil
 }
 
-// GetEventBySeq looks up an existing event at (run_id, seq) or by idempotency_key.
+// GetEventBySeq looks up an existing event at (run_id, seq).
 func (s *Store) GetEventBySeq(ctx context.Context, runID string, seq int32) (*RunEvent, error) {
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return nil, err
+	}
 	return scanRunEvent(s.pool.QueryRow(ctx, `
 SELECT run_id::text, seq, event_type, step_name, idempotency_key,
        payload, cost_usd::float8, prompt_tokens, completion_tokens, latency_ms, created_at
@@ -389,51 +429,69 @@ WHERE run_id = $1::uuid AND seq = $2`,
 	))
 }
 
-// VerifyLeaseAndBudget checks that the worker holds an active lease and that the
-// shared root_run_id tree has remaining USD and step budget. If the tree budget is
-// exhausted, it cascade-cancels the entire tree atomically.
-func (s *Store) VerifyLeaseAndBudget(ctx context.Context, runID, workerID string, seq int32) (*AgentRun, error) {
+// VerifyLeaseAndBudget checks that the worker holds an active lease (and is not canceled),
+// checks for an existing event at seq AFTER lease validation, and verifies shared root_run_id
+// tree USD and step budget. If the tree budget is exhausted, it cascade-cancels the tree atomically.
+func (s *Store) VerifyLeaseAndBudget(ctx context.Context, runID, workerID string, seq int32) (*AgentRun, *RunEvent, error) {
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return nil, nil, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin verify budget tx: %w", err)
+		return nil, nil, fmt.Errorf("begin verify budget tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, root, err := s.lockRunAndRootTx(ctx, tx, runID)
+	run, root, err := s.lockRunHierarchyTx(ctx, tx, runID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if run.Status == StatusCanceled || root.Status == StatusCanceled {
-		return nil, ErrRunCanceled
+		return nil, nil, ErrRunCanceled
 	}
 	if run.Status != StatusRunning {
-		return nil, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
+		return nil, nil, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
 	}
 	if workerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != workerID) {
-		return nil, ErrLeaseLost
+		return nil, nil, ErrLeaseLost
+	}
+
+	// Lease verified; check if (run_id, seq) was already committed for idempotent retry.
+	existing, err := scanRunEvent(tx.QueryRow(ctx, `
+SELECT run_id::text, seq, event_type, step_name, idempotency_key,
+       payload, cost_usd::float8, prompt_tokens, completion_tokens, latency_ms, created_at
+FROM run_events
+WHERE run_id = $1::uuid AND seq = $2`, runID, seq))
+	if err == nil {
+		return run, existing, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, nil, fmt.Errorf("check existing event during verify: %w", err)
 	}
 
 	if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, seq, 0, false); breakerErr != nil {
 		if cErr := tx.Commit(ctx); cErr != nil {
-			return nil, fmt.Errorf("commit budget circuit breaker: %w", cErr)
+			return nil, nil, fmt.Errorf("commit budget circuit breaker: %w", cErr)
 		}
-		return nil, breakerErr
+		return nil, nil, breakerErr
 	}
-	return run, nil
+	return run, nil, nil
 }
 
-// AppendEvent durably appends an event to run_events with idempotent deduplication
+// AppendEvent durably appends an event to run_events with lease validation BEFORE deduplication
 // and shared root_run_id budget/step circuit breaking.
 func (s *Store) AppendEvent(ctx context.Context, params AppendEventParams) (*RunEvent, bool, error) {
+	if err := validateUUID(params.RunID, "run_id"); err != nil {
+		return nil, false, err
+	}
 	if params.Seq <= 0 {
-		return nil, false, fmt.Errorf("seq must be > 0")
+		return nil, false, fmt.Errorf("%w: seq must be > 0", ErrInvalidInput)
 	}
 	payload := params.Payload
 	if len(payload) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
 	if !json.Valid(payload) {
-		return nil, false, fmt.Errorf("event payload must be valid JSON")
+		return nil, false, fmt.Errorf("%w: event payload must be valid JSON", ErrInvalidInput)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -442,15 +500,21 @@ func (s *Store) AppendEvent(ctx context.Context, params AppendEventParams) (*Run
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, root, err := s.lockRunAndRootTx(ctx, tx, params.RunID)
+	run, root, err := s.lockRunHierarchyTx(ctx, tx, params.RunID)
 	if err != nil {
 		return nil, false, err
 	}
 	if run.Status == StatusCanceled || root.Status == StatusCanceled {
 		return nil, false, ErrRunCanceled
 	}
+	if run.Status != StatusRunning {
+		return nil, false, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
+	}
+	if params.WorkerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != params.WorkerID) {
+		return nil, false, ErrLeaseLost
+	}
 
-	// Check for an existing event at (run_id, seq) first for idempotent replay / retry.
+	// Lease verified; check for existing event at (run_id, seq) for idempotent retry.
 	existing, err := scanRunEvent(tx.QueryRow(ctx, `
 SELECT run_id::text, seq, event_type, step_name, idempotency_key,
        payload, cost_usd::float8, prompt_tokens, completion_tokens, latency_ms, created_at
@@ -468,18 +532,13 @@ WHERE run_id = $1::uuid AND seq = $2`,
 		return nil, false, fmt.Errorf("check existing event: %w", err)
 	}
 
-	if run.Status != StatusRunning {
-		return nil, false, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
-	}
-	if params.WorkerID != "" && (run.LeaseOwner == nil || *run.LeaseOwner != params.WorkerID) {
-		return nil, false, ErrLeaseLost
-	}
-
-	if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, params.Seq, params.CostUSD, false); breakerErr != nil {
-		if cErr := tx.Commit(ctx); cErr != nil {
-			return nil, false, fmt.Errorf("commit budget circuit breaker: %w", cErr)
+	if !params.RecordBeforeCircuitBrk {
+		if breakerErr := s.enforceTreeBudgetTx(ctx, tx, root, params.Seq, params.CostUSD, false); breakerErr != nil {
+			if cErr := tx.Commit(ctx); cErr != nil {
+				return nil, false, fmt.Errorf("commit budget circuit breaker: %w", cErr)
+			}
+			return nil, false, breakerErr
 		}
-		return nil, false, breakerErr
 	}
 
 	var idemArg any
@@ -516,19 +575,33 @@ WHERE run_id = $1::uuid`,
 		return nil, false, fmt.Errorf("update agent_runs after event: %w", err)
 	}
 
+	// If external spend was already incurred (e.g. LLM call), we have now durably accounted
+	// for the real USD cost; check if total tree spend exceeded budget and trip the circuit breaker.
+	if params.RecordBeforeCircuitBrk {
+		if breakerErr := s.checkPostSpendBudgetTx(ctx, tx, root); breakerErr != nil {
+			if cErr := tx.Commit(ctx); cErr != nil {
+				return nil, false, fmt.Errorf("commit post-spend budget breaker: %w", cErr)
+			}
+			return inserted, false, breakerErr
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, fmt.Errorf("commit append event: %w", err)
 	}
 	return inserted, false, nil
 }
 
-// CompleteRun transitions a RUNNING task to COMPLETED and records a RUN_COMPLETED event.
+// CompleteRun transitions a RUNNING task to COMPLETED, locking ancestors top-down first to avoid AB-BA deadlocks.
 func (s *Store) CompleteRun(ctx context.Context, runID, workerID string, output json.RawMessage) (*AgentRun, error) {
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return nil, err
+	}
 	if len(output) == 0 {
-		output = json.RawMessage(`{}`)
+		output = json.RawMessage(`null`)
 	}
 	if !json.Valid(output) {
-		return nil, fmt.Errorf("output must be valid JSON")
+		return nil, fmt.Errorf("%w: output must be valid JSON", ErrInvalidInput)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -537,14 +610,15 @@ func (s *Store) CompleteRun(ctx context.Context, runID, workerID string, output 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, runID,
-	))
+	run, root, err := s.lockRunHierarchyTx(ctx, tx, runID)
 	if err != nil {
 		return nil, err
 	}
 	if run.Status == StatusCompleted {
 		return run, nil
+	}
+	if run.Status == StatusCanceled || root.Status == StatusCanceled {
+		return nil, ErrRunCanceled
 	}
 	if run.Status != StatusRunning {
 		return nil, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
@@ -591,22 +665,26 @@ RETURNING `+agentRunSelectCols,
 	return updated, nil
 }
 
-// FailRun transitions a RUNNING task to FAILED and records a RUN_FAILED event.
+// FailRun transitions a RUNNING task to FAILED, locking ancestors top-down first to avoid AB-BA deadlocks.
 func (s *Store) FailRun(ctx context.Context, runID, workerID, errorMessage string) (*AgentRun, error) {
+	if err := validateUUID(runID, "run_id"); err != nil {
+		return nil, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin fail tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := scanAgentRun(tx.QueryRow(ctx,
-		`SELECT `+agentRunSelectCols+` FROM agent_runs WHERE run_id = $1::uuid FOR UPDATE`, runID,
-	))
+	run, root, err := s.lockRunHierarchyTx(ctx, tx, runID)
 	if err != nil {
 		return nil, err
 	}
 	if run.Status == StatusFailed {
 		return run, nil
+	}
+	if run.Status == StatusCanceled || root.Status == StatusCanceled {
+		return nil, ErrRunCanceled
 	}
 	if run.Status != StatusRunning {
 		return nil, fmt.Errorf("%w: status=%s", ErrInvalidState, run.Status)
@@ -670,7 +748,7 @@ ORDER BY seq ASC`, runID)
 	}
 	defer rows.Close()
 
-	var events []RunEvent
+	events := make([]RunEvent, 0)
 	for rows.Next() {
 		ev, err := scanRunEvent(rows)
 		if err != nil {

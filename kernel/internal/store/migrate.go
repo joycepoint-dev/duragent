@@ -11,6 +11,8 @@ import (
 	"github.com/joycepoint-dev/duragent/kernel/migrations"
 )
 
+const migrationAdvisoryLockKey int64 = 7482910421
+
 // ListMigrations returns embedded SQL migration filenames sorted in lexical order.
 func ListMigrations() ([]string, error) {
 	entries, err := fs.ReadDir(migrations.FS, ".")
@@ -29,14 +31,27 @@ func ListMigrations() ([]string, error) {
 }
 
 // Migrate idempotently applies all embedded SQL migrations inside transactions,
-// recording applied versions in schema_migrations.
+// serialized across replicas with a PostgreSQL advisory lock.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) (applied []string, err error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquire connection for migration: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationAdvisoryLockKey); err != nil {
+		return nil, fmt.Errorf("acquire migration advisory lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey)
+	}()
+
 	const createTrackingTable = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version    TEXT PRIMARY KEY,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );`
-	if _, err := pool.Exec(ctx, createTrackingTable); err != nil {
+	if _, err := conn.Exec(ctx, createTrackingTable); err != nil {
 		return nil, fmt.Errorf("ensure schema_migrations table: %w", err)
 	}
 
@@ -46,7 +61,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	}
 
 	for _, name := range files {
-		tx, err := pool.Begin(ctx)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return applied, fmt.Errorf("begin migration tx %s: %w", name, err)
 		}

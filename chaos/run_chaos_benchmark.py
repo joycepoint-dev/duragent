@@ -151,8 +151,8 @@ def ensure_duragentd_binary() -> Path:
     return bin_path
 
 
-def seed_hibernating_agents(count: int, agent_type: str) -> list[str]:
-    """Insert `count` genuine SUSPENDED agents into PostgreSQL and return 20 sample run_ids."""
+def seed_hibernating_agents(count: int, agent_type: str, database_url: str) -> list[str]:
+    """Insert `count` genuine SUSPENDED agents into PostgreSQL (using psql if on PATH, else docker exec)."""
     sql = f"""
 WITH inserted AS (
     INSERT INTO agent_runs (
@@ -178,66 +178,37 @@ WITH inserted AS (
 )
 SELECT run_id::text FROM inserted LIMIT 20;
 """
-    # Fix root_run_id = run_id cleanly on the newly inserted hibernating rows
     fix_sql = f"UPDATE agent_runs SET root_run_id = run_id WHERE agent_type = '{agent_type}';"
-    out = subprocess.check_output(
-        [
-            "docker",
-            "exec",
-            "-i",
-            "duragent-postgres",
-            "psql",
-            "-U",
-            "duragent",
-            "-d",
-            "duragent",
-            "-t",
-            "-A",
-            "-c",
-            sql,
-        ],
-        text=True,
-    )
-    subprocess.run(
-        [
-            "docker",
-            "exec",
-            "-i",
-            "duragent-postgres",
-            "psql",
-            "-U",
-            "duragent",
-            "-d",
-            "duragent",
-            "-c",
-            fix_sql,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    if _psql_available():
+        out = subprocess.check_output(["psql", database_url, "-t", "-A", "-c", sql], text=True)
+        subprocess.run(["psql", database_url, "-c", fix_sql], check=True, stdout=subprocess.DEVNULL)
+    else:
+        out = subprocess.check_output(
+            ["docker", "exec", "-i", "duragent-postgres", "psql", "-U", "duragent", "-d", "duragent", "-t", "-A", "-c", sql],
+            text=True,
+        )
+        subprocess.run(
+            ["docker", "exec", "-i", "duragent-postgres", "psql", "-U", "duragent", "-d", "duragent", "-c", fix_sql],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def cleanup_chaos_rows(agent_type: str, hib_agent_type: str) -> None:
+def _psql_available() -> bool:
+    import shutil
+
+    return shutil.which("psql") is not None
+
+
+def cleanup_chaos_rows(agent_type: str, hib_agent_type: str, database_url: str) -> None:
     sql = f"DELETE FROM agent_runs WHERE agent_type IN ('{agent_type}', '{hib_agent_type}');"
-    subprocess.run(
-        [
-            "docker",
-            "exec",
-            "-i",
-            "duragent-postgres",
-            "psql",
-            "-U",
-            "duragent",
-            "-d",
-            "duragent",
-            "-c",
-            sql,
-        ],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    cmd = (
+        ["psql", database_url, "-c", sql]
+        if _psql_available()
+        else ["docker", "exec", "-i", "duragent-postgres", "psql", "-U", "duragent", "-d", "duragent", "-c", sql]
     )
+    subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 async def wait_health(kernel_url: str) -> None:
@@ -324,7 +295,7 @@ async def run_benchmark() -> dict[str, Any]:
 
         # Phase 1: Seed 10,000 zero-cost hibernating agents in SUSPENDED state
         t_seed0 = time.perf_counter()
-        sample_hib_ids = seed_hibernating_agents(hibernating_target, hib_agent_type)
+        sample_hib_ids = seed_hibernating_agents(hibernating_target, hib_agent_type, database_url)
         seed_elapsed = time.perf_counter() - t_seed0
         rss_after_10k_mb = get_process_rss_mb(kernel_proc.pid)
 
@@ -361,6 +332,7 @@ async def run_benchmark() -> dict[str, Any]:
 
         # Phase 2: Submit 500 concurrent active multi-step runs while randomly hard-killing workers!
         submit_times: dict[str, float] = {}
+        submitted_ids: list[str] = []
         sem = asyncio.Semaphore(40)
 
         async def submit_one(client: httpx.AsyncClient, i: int) -> str:
@@ -379,49 +351,82 @@ async def run_benchmark() -> dict[str, Any]:
                 r.raise_for_status()
                 rid = r.json()["run"]["runId"]
                 submit_times[rid] = t0
+                submitted_ids.append(rid)
                 return rid
 
-        t_active_start = time.perf_counter()
-        async with httpx.AsyncClient(base_url=kernel_url, timeout=30.0) as client:
-            active_run_ids = await asyncio.gather(*[submit_one(client, i) for i in range(active_target)])
-
-        # Chaos Reaper loop + convergence monitor
+        # Chaos Reaper + concurrent submission & convergence monitor
         kills_injected = 0
-        last_kill_at = time.perf_counter()
         completed_ids: dict[str, float] = {}
         peak_rss_mb = rss_after_10k_mb
+        done_event = asyncio.Event()
+        poll_sem = asyncio.Semaphore(50)
 
-        async with httpx.AsyncClient(base_url=kernel_url, timeout=30.0) as client:
-            while len(completed_ids) < active_target:
-                now = time.perf_counter()
-                if now - last_kill_at >= kill_interval_sec and workers:
-                    victim_idx = random.randrange(len(workers))
-                    hard_kill(workers[victim_idx])
-                    kills_injected += 1
-                    workers[victim_idx] = spawn_worker(victim_idx)
-                    last_kill_at = now
+        async def chaos_reaper() -> None:
+            nonlocal kills_injected
+            if not workers or kill_interval_sec <= 0:
+                return
+            initial_delay = min(1.5, kill_interval_sec * 0.5)
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=initial_delay)
+                return
+            except TimeoutError:
+                pass
+            while not done_event.is_set():
+                victim_idx = random.randrange(len(workers))
+                hard_kill(workers[victim_idx])
+                kills_injected += 1
+                workers[victim_idx] = spawn_worker(victim_idx)
+                try:
+                    await asyncio.wait_for(done_event.wait(), timeout=kill_interval_sec)
+                    return
+                except TimeoutError:
+                    pass
 
-                # Poll active runs batch via ListRuns (limit 200 per status) or GetRun on remaining
-                remaining = [rid for rid in active_run_ids if rid not in completed_ids]
-                check_batch = remaining[:80]
+        t_active_start = time.perf_counter()
+        reaper_task = asyncio.create_task(chaos_reaper())
+        try:
+            async with httpx.AsyncClient(
+                base_url=kernel_url,
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=120, max_keepalive_connections=60),
+            ) as client:
+                async def submit_all() -> list[str]:
+                    return list(await asyncio.gather(*[submit_one(client, i) for i in range(active_target)]))
+
+                submit_task = asyncio.create_task(submit_all())
 
                 async def check_one(rid: str) -> None:
-                    resp = await client.post(
-                        "/duragent.v1.DuragentService/GetRun",
-                        json={"runId": rid, "includeEvents": False},
-                    )
-                    resp.raise_for_status()
-                    st = resp.json()["run"]["status"]
-                    if st == "RUN_STATUS_COMPLETED":
-                        completed_ids[rid] = (time.perf_counter() - submit_times[rid]) * 1000.0
-                    elif st in ("RUN_STATUS_FAILED", "RUN_STATUS_CANCELED"):
-                        raise RuntimeError(f"Active chaos run {rid} terminated unexpectedly: {st}")
+                    async with poll_sem:
+                        resp = await client.post(
+                            "/duragent.v1.DuragentService/GetRun",
+                            json={"runId": rid, "includeEvents": False},
+                        )
+                        resp.raise_for_status()
+                        st = resp.json()["run"]["status"]
+                        if st == "RUN_STATUS_COMPLETED":
+                            completed_ids[rid] = (time.perf_counter() - submit_times[rid]) * 1000.0
+                        elif st in ("RUN_STATUS_FAILED", "RUN_STATUS_CANCELED"):
+                            raise RuntimeError(f"Active chaos run {rid} terminated unexpectedly: {st}")
 
-                await asyncio.gather(*[check_one(rid) for rid in check_batch])
-                peak_rss_mb = max(peak_rss_mb, get_process_rss_mb(kernel_proc.pid))
+                while len(completed_ids) < active_target:
+                    if submit_task.done():
+                        # Propagate any submission exception immediately
+                        submit_task.result()
 
-                if len(completed_ids) < active_target:
-                    await asyncio.sleep(0.25)
+                    # Poll ALL remaining active runs in bounded concurrency chunks so P50/P95/P99
+                    # completion latencies are accurately measured (no head-of-line truncation!).
+                    remaining = [rid for rid in list(submitted_ids) if rid not in completed_ids]
+                    if remaining:
+                        await asyncio.gather(*[check_one(rid) for rid in remaining])
+                    peak_rss_mb = max(peak_rss_mb, get_process_rss_mb(kernel_proc.pid))
+
+                    if len(completed_ids) < active_target:
+                        await asyncio.sleep(0.20)
+
+                await submit_task
+        finally:
+            done_event.set()
+            await reaper_task
 
         total_active_sec = time.perf_counter() - t_active_start
         completion_latencies_ms = list(completed_ids.values())
@@ -479,7 +484,7 @@ async def run_benchmark() -> dict[str, Any]:
             hard_kill(w)
         hard_kill(kernel_proc)
         ledger.stop()
-        cleanup_chaos_rows(active_agent_type, hib_agent_type)
+        cleanup_chaos_rows(active_agent_type, hib_agent_type, database_url)
 
 
 def write_benchmark_markdown(r: dict[str, Any]) -> None:

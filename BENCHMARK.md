@@ -4,7 +4,7 @@
 
 ## Test Environment & Scenario
 
-- **Timestamp**: 2026-12-31 07:57:54 UTC
+- **Timestamp**: 2026-12-31 08:39:28 UTC
 - **Host Platform**: `Windows 10 (AMD64)`
 - **Hibernating Fleet**: **10,000** Agents in `SUSPENDED` state (`wait_signal("webhook_wake", timeout="72h")`)
 - **Concurrent Active Fleet**: **500** multi-step Agents (`READ_ONLY` tool → `ctx.llm` → `SIDE_EFFECT` 2PC `tool_outbox` payment ledger)
@@ -17,14 +17,14 @@
 | Metric | Measured Result | Target / SLA | Status |
 | :--- | :---: | :---: | :---: |
 | **Hibernating Agents (`SUSPENDED`)** | **10,000** | 10,000 | PASS |
-| **Kernel RSS (Baseline → 10,000 Hibernating)** | **17.42 MiB → 17.45 MiB** | Flat low-water mark | PASS |
-| **Kernel Peak RSS (10,000 Hibernating + 500 Active)** | **128.45 MiB** | < 256 MiB | PASS |
-| **Signal Wakeup Latency (P50 / P95 / P99)** | **61.2 ms / 121.9 ms / 1482.7 ms** | Sub-second | PASS |
+| **Kernel RSS (Baseline → 10,000 Hibernating)** | **18.0 MiB → 18.01 MiB** | Flat low-water mark | PASS |
+| **Kernel Peak RSS (10,000 Hibernating + 500 Active)** | **125.22 MiB** | < 256 MiB | PASS |
+| **Signal Wakeup Latency (P50 / P95 / P99)** | **43.7 ms / 69.9 ms / 1725.5 ms** | Sub-second | PASS |
 | **Active Runs Converged** | **500 / 500 (100.0%)** | 100.0% | PASS |
-| **Random Worker Hard-Kills Injected** | **4** (reclaimed leases: **0**) | Continuous chaos | PASS |
-| **Active Throughput** | **13.14 runs/s** (**52.55 WAL events/s**) | High concurrency | PASS |
-| **End-to-End Completion Latency (P50 / P95 / P99)** | **20072.5 ms / 21481.0 ms / 22198.3 ms** | Bounded under kills | PASS |
-| **External Side-Effect Charges** | **500 / 500** (HTTP attempts: 500, Idempotency-Key dedup hits: 0) | Exactly-Once | PASS |
+| **Random Worker Hard-Kills Injected** | **7** (reclaimed leases: **2**) | Continuous chaos | PASS |
+| **Active Throughput** | **21.48 runs/s** (**85.93 WAL events/s**) | High concurrency | PASS |
+| **End-to-End Completion Latency (P50 / P95 / P99)** | **9605.3 ms / 13192.9 ms / 14482.0 ms** | Bounded under kills | PASS |
+| **External Side-Effect Charges** | **500 / 500** (HTTP attempts: 501, Idempotency-Key dedup hits: 1) | Exactly-Once | PASS |
 | **Duplicate Side-Effect Rate** | **0.00%** | **0.00%** | PASS |
 
 ---

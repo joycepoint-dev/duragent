@@ -105,3 +105,94 @@ func TestHandlerInvokeLLMDeduplication(t *testing.T) {
 		t.Fatalf("CompleteRun: %v", err)
 	}
 }
+
+func TestHandlerExecuteToolWasmExecAndBearerAuth(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("DATABASE_URL not set; skipping handler wasm_exec test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect postgres: %v", err)
+	}
+	defer pool.Close()
+
+	if _, err := store.Migrate(ctx, pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	st := store.New(pool)
+	h := server.NewHandler("1.0.0", st, llmrouter.NewMockProvider(), nil)
+	mux := http.NewServeMux()
+	path, rpcHandler := duragentv1connect.NewDuragentServiceHandler(h)
+	mux.Handle(path, rpcHandler)
+	server.RegisterHTTPRoutes(mux, "1.0.0", st, nil)
+
+	ts := httptest.NewServer(server.WithBearerAuth(mux, "secret-token-123"))
+	defer ts.Close()
+
+	// Unauthenticated request to /api/stats MUST return 401
+	unauthResp, err := ts.Client().Get(ts.URL + "/api/stats")
+	if err != nil || unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Bearer token, got resp=%v err=%v", unauthResp, err)
+	}
+	_ = unauthResp.Body.Close()
+
+	// /healthz remains accessible without token
+	hzResp, err := ts.Client().Get(ts.URL + "/healthz")
+	if err != nil || hzResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /healthz, got resp=%v err=%v", hzResp, err)
+	}
+	_ = hzResp.Body.Close()
+
+	// ExecuteTool("wasm_exec") via authenticated ConnectRPC client
+	authClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r2 := r.Clone(r.Context())
+			r2.Header.Set("Authorization", "Bearer secret-token-123")
+			return http.DefaultTransport.RoundTrip(r2)
+		}),
+	}
+	client := duragentv1connect.NewDuragentServiceClient(authClient, ts.URL)
+	agentType := "test_wasm_tool_" + time.Now().Format("150405.000000")
+
+	sub, err := client.SubmitRun(ctx, connect.NewRequest(&duragentv1.SubmitRunRequest{
+		AgentType: agentType, InputJson: `{}`,
+	}))
+	if err != nil {
+		t.Fatalf("SubmitRun: %v", err)
+	}
+	runID := sub.Msg.Run.RunId
+	if _, err := client.PollTask(ctx, connect.NewRequest(&duragentv1.PollTaskRequest{
+		WorkerId: "w-wasm", AgentTypes: []string{agentType}, LeaseSeconds: 30,
+	})); err != nil {
+		t.Fatalf("PollTask: %v", err)
+	}
+
+	// Base64 of minimal add(i32, i32) -> i32 WASM binary
+	const wasmAddB64 = "AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags="
+	execResp, err := client.ExecuteTool(ctx, connect.NewRequest(&duragentv1.ExecuteToolRequest{
+		RunId:       runID,
+		WorkerId:    "w-wasm",
+		Seq:         1,
+		ToolName:    "wasm_exec",
+		Purity:      duragentv1.ToolPurity_TOOL_PURITY_READ_ONLY,
+		RequestJson: `{"wasm_base64":"` + wasmAddB64 + `","function_name":"add","args":[20,22],"timeout_ms":2000}`,
+	}))
+	if err != nil {
+		t.Fatalf("ExecuteTool wasm_exec failed: %v", err)
+	}
+	if execResp.Msg.Event == nil || execResp.Msg.Event.LatencyMs <= 0 {
+		t.Fatalf("expected non-zero latency_ms on ExecuteTool event, got %+v", execResp.Msg.Event)
+	}
+	if execResp.Msg.ResponseJson == "" || execResp.Msg.Deduplicated {
+		t.Fatalf("unexpected ExecuteTool response: %+v", execResp.Msg)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

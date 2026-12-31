@@ -115,7 +115,53 @@ func TestSmartRouter429BackoffAndModelFallback(t *testing.T) {
 	if fallbackMock.CallCount() != 1 {
 		t.Fatalf("expected fallbackMock CallCount == 1, got %d", fallbackMock.CallCount())
 	}
+	// Verify SmartRouter actually retried primary429 (1 initial + MaxRetries=2 -> 3 attempts) before falling back!
+	if primary429.calls != 3 {
+		t.Fatalf("expected primary429 to be retried 3 times after cooldown expiry, got %d", primary429.calls)
+	}
 	if router.Stats().Fallbacks != 1 {
 		t.Fatalf("expected router.Stats().Fallbacks == 1, got %d", router.Stats().Fallbacks)
+	}
+}
+
+type modelSelective429Provider struct {
+	id             string
+	primary429Hits int
+	fallbackHits   int
+}
+
+func (p *modelSelective429Provider) Invoke(_ context.Context, req llmrouter.InvokeRequest) (*llmrouter.InvokeResponse, error) {
+	if req.Model == "gpt-4o" {
+		p.primary429Hits++
+		return nil, &llmrouter.RateLimitError{BackendID: p.id, Model: req.Model, RetryAfter: 10 * time.Millisecond}
+	}
+	p.fallbackHits++
+	return &llmrouter.InvokeResponse{
+		ContentJSON:    `{"ok":true}`,
+		EffectiveModel: req.Model,
+		Provider:       "shared-backend",
+	}, nil
+}
+
+func TestSmartRouterPerModelCooldownOnSharedBackend(t *testing.T) {
+	shared := &modelSelective429Provider{id: "shared-openai"}
+	router := llmrouter.NewSmartRouter(
+		[]llmrouter.Backend{{ID: "shared-openai", Provider: shared}},
+		llmrouter.SmartRouterConfig{
+			FallbackModels:  map[string]string{"gpt-4o": "gpt-4o-mini"},
+			MaxRetries:      1,
+			BaseBackoff:     5 * time.Millisecond,
+			DefaultCooldown: 500 * time.Millisecond,
+		},
+	)
+	resp, err := router.Invoke(context.Background(), llmrouter.InvokeRequest{
+		Model:        "gpt-4o",
+		MessagesJSON: `[{"role":"user","content":"test shared backend fallback"}]`,
+	})
+	if err != nil {
+		t.Fatalf("expected fallback to succeed on shared backend, got %v", err)
+	}
+	if !resp.FallbackUsed || resp.EffectiveModel != "gpt-4o-mini" || shared.fallbackHits != 1 {
+		t.Fatalf("unexpected fallback response: resp=%+v shared=%+v", resp, shared)
 	}
 }

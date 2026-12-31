@@ -178,8 +178,12 @@ func TestStoreLeaseExpiryReclaim(t *testing.T) {
 		t.Fatalf("first PollTask failed: run=%v err=%v", claimed1, err)
 	}
 
-	// Wait for 1s lease to expire
+	// Wait for 1s lease to expire, reclaim expired leases, then verify another worker claims it.
 	time.Sleep(1200 * time.Millisecond)
+	reclaimed, err := st.ReclaimExpiredLeases(ctx, 50)
+	if err != nil || reclaimed < 1 {
+		t.Fatalf("ReclaimExpiredLeases failed: reclaimed=%d err=%v", reclaimed, err)
+	}
 
 	claimed2, _, err := st.PollTask(ctx, "worker-alive", []string{agentType}, 10)
 	if err != nil || claimed2 == nil || claimed2.RunID != run.RunID {
