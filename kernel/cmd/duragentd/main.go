@@ -12,36 +12,25 @@ import (
 	"syscall"
 	"time"
 
-	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5/pgxpool"
-	duragentv1 "github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1"
 	"github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1/duragentv1connect"
+	"github.com/joycepoint-dev/duragent/kernel/internal/llmrouter"
+	"github.com/joycepoint-dev/duragent/kernel/internal/server"
 	"github.com/joycepoint-dev/duragent/kernel/internal/store"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )
 
-const kernelVersion = "0.1.0-scaffold"
-
-type scaffoldHandler struct {
-	duragentv1connect.UnimplementedDuragentServiceHandler
-}
-
-func (s *scaffoldHandler) HealthCheck(
-	_ context.Context,
-	_ *connect.Request[duragentv1.HealthCheckRequest],
-) (*connect.Response[duragentv1.HealthCheckResponse], error) {
-	return connect.NewResponse(&duragentv1.HealthCheckResponse{
-		Status:  "ok",
-		Version: kernelVersion,
-	}), nil
-}
+const kernelVersion = "0.2.0-replay-mvp"
 
 func main() {
 	var (
 		listenAddr  = flag.String("listen", envOrDefault("DURAGENT_LISTEN", ":8080"), "HTTP/ConnectRPC listen address")
 		databaseURL = flag.String("database-url", envOrDefault("DATABASE_URL", "postgres://duragent:duragent@localhost:55432/duragent?sslmode=disable"), "PostgreSQL connection URL")
 		migrateOnly = flag.Bool("migrate-only", false, "Run database migrations and exit")
+		llmProvider = flag.String("llm-provider", envOrDefault("DURAGENT_LLM_PROVIDER", "mock"), "LLM provider: mock | openai")
+		llmBaseURL  = flag.String("llm-base-url", envOrDefault("DURAGENT_LLM_BASE_URL", ""), "OpenAI-compatible base URL (e.g. https://api.openai.com/v1)")
+		llmAPIKey   = flag.String("llm-api-key", envOrDefault("DURAGENT_LLM_API_KEY", ""), "API key for OpenAI-compatible provider")
 	)
 	flag.Parse()
 
@@ -76,8 +65,16 @@ func main() {
 		return
 	}
 
+	st := store.New(pool)
+	llm := llmrouter.NewFromConfig(llmrouter.Config{
+		Provider: *llmProvider,
+		BaseURL:  *llmBaseURL,
+		APIKey:   *llmAPIKey,
+	})
+
+	svc := server.NewHandler(kernelVersion, st, llm, logger)
 	mux := http.NewServeMux()
-	path, handler := duragentv1connect.NewDuragentServiceHandler(&scaffoldHandler{})
+	path, handler := duragentv1connect.NewDuragentServiceHandler(svc)
 	mux.Handle(path, handler)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -97,7 +94,11 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	logger.Info("duragentd kernel listening", "addr", *listenAddr, "version", kernelVersion)
+	logger.Info("duragentd kernel listening",
+		"addr", *listenAddr,
+		"version", kernelVersion,
+		"llm_provider", *llmProvider,
+	)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server exited with error", "error", err)
 		os.Exit(1)

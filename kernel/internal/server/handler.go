@@ -1,0 +1,355 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+
+	"connectrpc.com/connect"
+	duragentv1 "github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1"
+	"github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1/duragentv1connect"
+	"github.com/joycepoint-dev/duragent/kernel/internal/llmrouter"
+	"github.com/joycepoint-dev/duragent/kernel/internal/store"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// Handler implements duragentv1connect.DuragentServiceHandler.
+type Handler struct {
+	duragentv1connect.UnimplementedDuragentServiceHandler
+
+	version string
+	store   *store.Store
+	llm     llmrouter.Provider
+	logger  *slog.Logger
+}
+
+// NewHandler creates a ConnectRPC service handler backed by PostgreSQL Store and LLM Provider.
+func NewHandler(version string, st *store.Store, llm llmrouter.Provider, logger *slog.Logger) *Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if llm == nil {
+		llm = llmrouter.NewMockProvider()
+	}
+	return &Handler{
+		version: version,
+		store:   st,
+		llm:     llm,
+		logger:  logger,
+	}
+}
+
+func mapStoreError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, store.ErrLeaseLost):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, store.ErrNonDeterminism):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, store.ErrBudgetExceeded):
+		return connect.NewError(connect.CodeResourceExhausted, err)
+	case errors.Is(err, store.ErrMaxStepsExceeded):
+		return connect.NewError(connect.CodeResourceExhausted, err)
+	case errors.Is(err, store.ErrInvalidState):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	default:
+		return connect.NewError(connect.CodeInternal, err)
+	}
+}
+
+func (h *Handler) HealthCheck(
+	_ context.Context,
+	_ *connect.Request[duragentv1.HealthCheckRequest],
+) (*connect.Response[duragentv1.HealthCheckResponse], error) {
+	return connect.NewResponse(&duragentv1.HealthCheckResponse{
+		Status:  "ok",
+		Version: h.version,
+	}), nil
+}
+
+func (h *Handler) SubmitRun(
+	ctx context.Context,
+	req *connect.Request[duragentv1.SubmitRunRequest],
+) (*connect.Response[duragentv1.SubmitRunResponse], error) {
+	msg := req.Msg
+	if msg.AgentType == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("agent_type is required"))
+	}
+	var parentID *string
+	if msg.ParentRunId != "" {
+		p := msg.ParentRunId
+		parentID = &p
+	}
+	inputRaw := json.RawMessage(msg.InputJson)
+	if len(inputRaw) == 0 {
+		inputRaw = json.RawMessage(`{}`)
+	}
+
+	run, err := h.store.SubmitRun(ctx, store.SubmitRunParams{
+		AgentType:       msg.AgentType,
+		WorkflowVersion: msg.WorkflowVersion,
+		InputPayload:    inputRaw,
+		Priority:        msg.Priority,
+		MaxSteps:        msg.MaxSteps,
+		BudgetUSDLimit:  msg.BudgetUsdLimit,
+		ParentRunID:     parentID,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+
+	h.logger.Info("run submitted", "run_id", run.RunID, "agent_type", run.AgentType, "version", run.WorkflowVersion)
+	return connect.NewResponse(&duragentv1.SubmitRunResponse{
+		Run: agentRunToProto(run),
+	}), nil
+}
+
+func (h *Handler) GetRun(
+	ctx context.Context,
+	req *connect.Request[duragentv1.GetRunRequest],
+) (*connect.Response[duragentv1.GetRunResponse], error) {
+	if req.Msg.RunId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id is required"))
+	}
+	run, events, err := h.store.GetRun(ctx, req.Msg.RunId, req.Msg.IncludeEvents)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	pbEvents := make([]*duragentv1.RunEvent, 0, len(events))
+	for i := range events {
+		pbEvents = append(pbEvents, runEventToProto(&events[i]))
+	}
+	return connect.NewResponse(&duragentv1.GetRunResponse{
+		Run:    agentRunToProto(run),
+		Events: pbEvents,
+	}), nil
+}
+
+func (h *Handler) ListRuns(
+	ctx context.Context,
+	req *connect.Request[duragentv1.ListRunsRequest],
+) (*connect.Response[duragentv1.ListRunsResponse], error) {
+	runs, err := h.store.ListRuns(ctx, store.ListRunsFilter{
+		Status:    runStatusFromProto(req.Msg.StatusFilter),
+		AgentType: req.Msg.AgentType,
+		Limit:     req.Msg.Limit,
+		Offset:    req.Msg.Offset,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	pbRuns := make([]*duragentv1.AgentRun, 0, len(runs))
+	for i := range runs {
+		pbRuns = append(pbRuns, agentRunToProto(&runs[i]))
+	}
+	return connect.NewResponse(&duragentv1.ListRunsResponse{
+		Runs: pbRuns,
+	}), nil
+}
+
+func (h *Handler) PollTask(
+	ctx context.Context,
+	req *connect.Request[duragentv1.PollTaskRequest],
+) (*connect.Response[duragentv1.PollTaskResponse], error) {
+	if req.Msg.WorkerId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("worker_id is required"))
+	}
+	run, events, err := h.store.PollTask(ctx, req.Msg.WorkerId, req.Msg.AgentTypes, req.Msg.LeaseSeconds)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	if run == nil {
+		return connect.NewResponse(&duragentv1.PollTaskResponse{HasTask: false}), nil
+	}
+	pbEvents := make([]*duragentv1.RunEvent, 0, len(events))
+	for i := range events {
+		pbEvents = append(pbEvents, runEventToProto(&events[i]))
+	}
+	h.logger.Info("task claimed", "run_id", run.RunID, "worker_id", req.Msg.WorkerId, "history_events", len(events))
+	return connect.NewResponse(&duragentv1.PollTaskResponse{
+		HasTask: true,
+		Run:     agentRunToProto(run),
+		Events:  pbEvents,
+	}), nil
+}
+
+func (h *Handler) HeartbeatTask(
+	ctx context.Context,
+	req *connect.Request[duragentv1.HeartbeatTaskRequest],
+) (*connect.Response[duragentv1.HeartbeatTaskResponse], error) {
+	if req.Msg.RunId == "" || req.Msg.WorkerId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id and worker_id are required"))
+	}
+	valid, expiry, err := h.store.HeartbeatTask(ctx, req.Msg.RunId, req.Msg.WorkerId, req.Msg.LeaseSeconds)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	resp := &duragentv1.HeartbeatTaskResponse{LeaseValid: valid}
+	if valid {
+		resp.LeaseExpiresAt = timestamppb.New(expiry)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *Handler) AppendEvent(
+	ctx context.Context,
+	req *connect.Request[duragentv1.AppendEventRequest],
+) (*connect.Response[duragentv1.AppendEventResponse], error) {
+	msg := req.Msg
+	if msg.RunId == "" || msg.Seq <= 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id and seq > 0 are required"))
+	}
+	evType := eventTypeFromProto(msg.EventType)
+	if evType == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid event_type is required"))
+	}
+
+	ev, dedup, err := h.store.AppendEvent(ctx, store.AppendEventParams{
+		RunID:            msg.RunId,
+		WorkerID:         msg.WorkerId,
+		Seq:              msg.Seq,
+		EventType:        evType,
+		StepName:         msg.StepName,
+		IdempotencyKey:   msg.IdempotencyKey,
+		Payload:          json.RawMessage(msg.PayloadJson),
+		CostUSD:          msg.CostUsd,
+		PromptTokens:     msg.PromptTokens,
+		CompletionTokens: msg.CompletionTokens,
+		LatencyMS:        msg.LatencyMs,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	return connect.NewResponse(&duragentv1.AppendEventResponse{
+		Event:        runEventToProto(ev),
+		Deduplicated: dedup,
+	}), nil
+}
+
+func (h *Handler) InvokeLLM(
+	ctx context.Context,
+	req *connect.Request[duragentv1.InvokeLLMRequest],
+) (*connect.Response[duragentv1.InvokeLLMResponse], error) {
+	msg := req.Msg
+	if msg.RunId == "" || msg.Seq <= 0 || msg.Model == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id, seq > 0, and model are required"))
+	}
+
+	// 1. Check WAL first so a retried InvokeLLM never invokes the external LLM twice.
+	existing, err := h.store.GetEventBySeq(ctx, msg.RunId, msg.Seq)
+	if err == nil {
+		if existing.EventType != store.EventLLMCompleted {
+			return nil, connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("%w: seq=%d has %s instead of %s", store.ErrNonDeterminism, msg.Seq, existing.EventType, store.EventLLMCompleted))
+		}
+		return connect.NewResponse(&duragentv1.InvokeLLMResponse{
+			Event:        runEventToProto(existing),
+			ContentJson:  extractLLMContentJSON(existing.Payload),
+			Deduplicated: true,
+		}), nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, mapStoreError(err)
+	}
+
+	// 2. Verify worker lease, step limit, and remaining USD budget before calling LLM.
+	if _, err := h.store.VerifyLeaseAndBudget(ctx, msg.RunId, msg.WorkerId, msg.Seq); err != nil {
+		return nil, mapStoreError(err)
+	}
+
+	// 3. Call configured LLM provider (Mock or OpenAI-compatible).
+	llmResp, err := h.llm.Invoke(ctx, llmrouter.InvokeRequest{
+		Model:              msg.Model,
+		MessagesJSON:       msg.MessagesJson,
+		ResponseSchemaJSON: msg.ResponseSchemaJson,
+		PrefixHash:         msg.PrefixHash,
+	})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("llm invoke failed: %w", err))
+	}
+
+	// 4. Durably record LLM_COMPLETED in WAL and deduct cost atomically.
+	payloadObj := map[string]any{
+		"model":    msg.Model,
+		"provider": llmResp.Provider,
+		"content":  json.RawMessage(llmResp.ContentJSON),
+	}
+	payloadBytes, err := json.Marshal(payloadObj)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+
+	idemSum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:llm:%s", msg.RunId, msg.Seq, msg.Model)))
+	idemKey := hex.EncodeToString(idemSum[:])
+
+	ev, dedup, err := h.store.AppendEvent(ctx, store.AppendEventParams{
+		RunID:            msg.RunId,
+		WorkerID:         msg.WorkerId,
+		Seq:              msg.Seq,
+		EventType:        store.EventLLMCompleted,
+		StepName:         msg.Model,
+		IdempotencyKey:   idemKey,
+		Payload:          payloadBytes,
+		CostUSD:          llmResp.CostUSD,
+		PromptTokens:     llmResp.PromptTokens,
+		CompletionTokens: llmResp.CompletionTokens,
+		LatencyMS:        llmResp.LatencyMS,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+
+	return connect.NewResponse(&duragentv1.InvokeLLMResponse{
+		Event:        runEventToProto(ev),
+		ContentJson:  extractLLMContentJSON(ev.Payload),
+		Deduplicated: dedup,
+	}), nil
+}
+
+func extractLLMContentJSON(payload json.RawMessage) string {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &m); err == nil {
+		if c, ok := m["content"]; ok {
+			return string(c)
+		}
+	}
+	return string(payload)
+}
+
+func (h *Handler) CompleteRun(
+	ctx context.Context,
+	req *connect.Request[duragentv1.CompleteRunRequest],
+) (*connect.Response[duragentv1.CompleteRunResponse], error) {
+	if req.Msg.RunId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id is required"))
+	}
+	run, err := h.store.CompleteRun(ctx, req.Msg.RunId, req.Msg.WorkerId, json.RawMessage(req.Msg.OutputJson))
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	h.logger.Info("run completed", "run_id", run.RunID, "current_seq", run.CurrentSeq)
+	return connect.NewResponse(&duragentv1.CompleteRunResponse{
+		Run: agentRunToProto(run),
+	}), nil
+}
+
+func (h *Handler) FailRun(
+	ctx context.Context,
+	req *connect.Request[duragentv1.FailRunRequest],
+) (*connect.Response[duragentv1.FailRunResponse], error) {
+	if req.Msg.RunId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id is required"))
+	}
+	run, err := h.store.FailRun(ctx, req.Msg.RunId, req.Msg.WorkerId, req.Msg.ErrorMessage)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	h.logger.Warn("run failed", "run_id", run.RunID, "error", req.Msg.ErrorMessage)
+	return connect.NewResponse(&duragentv1.FailRunResponse{
+		Run: agentRunToProto(run),
+	}), nil
+}

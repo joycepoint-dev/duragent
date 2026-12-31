@@ -50,7 +50,7 @@ duragent/
 └── scripts/                   # Cross-platform codegen & migration scripts
 ```
 
-## Quickstart (Milestone 0 Scaffold)
+## Quickstart (Milestone 1 — Durable Replay MVP)
 
 ### 1. Start PostgreSQL 16
 
@@ -92,10 +92,19 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
+### 5. Run the `kill -9` Crash-Recovery Verification
+
+Launches a 5-step Agent (3 tools + 2 OpenAI-compatible LLM calls), hard-kills both the Python Worker and `duragentd` right after Step 3 commits to PostgreSQL WAL, restarts both, and asserts every step's external call count is **strictly 1**:
+
+```powershell
+$env:DATABASE_URL="postgres://duragent:duragent@localhost:55432/duragent?sslmode=disable"
+.\sdk\python\.venv\Scripts\python.exe .\chaos\verify_kill9_replay.py
+```
+
 ## Roadmap
 
-- **Milestone 0 (`v0.1.0-scaffold`)**: Monorepo scaffold, PostgreSQL schema & idempotent migrations, Protobuf/ConnectRPC contract, CI pipeline.
-- **Milestone 1 (`v0.2.0-replay-mvp`)**: Durable WAL kernel + Python deterministic replay loop + `kill -9` zero-duplicate verification.
+- **Milestone 0 (`v0.1.0-scaffold`)** ✅: Monorepo scaffold, PostgreSQL schema & idempotent migrations, Protobuf/ConnectRPC contract, CI pipeline.
+- **Milestone 1 (`v0.2.0-replay-mvp`)** ✅: Durable WAL kernel + Python deterministic replay loop + `kill -9` zero-duplicate verification.
 - **Milestone 2 (`v0.3.0-durable-scheduler`)**: `SKIP LOCKED` scheduler, lease heartbeats & reclaimer, zero-cost sleep/signals, 2PC `tool_outbox`.
 - **Milestone 3 (`v0.4.0-fork-multiagent`)**: CoW `ForkRun`, workflow version pinning, multi-agent trees, shared budget limits & cascade cancel.
 - **Milestone 4 (`v0.5.0-sandbox-llmrouter`)**: `wazero` WASM + Docker sandboxes, Egress Credential Vault Proxy, Prefix-affinity LLM Router.
