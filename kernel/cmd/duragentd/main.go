@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -22,7 +21,7 @@ import (
 	"golang.org/x/net/http2/h2c"
 )
 
-const kernelVersion = "0.5.0-sandbox-llmrouter"
+const kernelVersion = "1.0.0"
 
 func main() {
 	var (
@@ -86,14 +85,11 @@ func main() {
 	mux := http.NewServeMux()
 	path, handler := duragentv1connect.NewDuragentServiceHandler(svc)
 	mux.Handle(path, handler)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"status":"ok","version":%q}`, kernelVersion)
-	})
+	server.RegisterHTTPRoutes(mux, kernelVersion, st, sched)
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
-		Handler:           h2c.NewHandler(mux, &http2.Server{}),
+		Handler:           h2c.NewHandler(server.WithCORS(mux), &http2.Server{}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

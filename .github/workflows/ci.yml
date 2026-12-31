@@ -154,3 +154,21 @@ jobs:
         env:
           DURAGENTD_BIN: ${{ github.workspace }}/tmp/duragentd
         run: pytest -v -s tests/test_kill9_recovery.py tests/test_scheduler_e2e.py tests/test_milestone3_e2e.py
+
+  ui-build:
+    name: React Time-Travel Console Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install & Build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
