@@ -209,6 +209,97 @@ class KernelClient:
             },
         )
 
+    async def suspend_run(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        seq: int,
+        waiting_signal: str = "",
+        timeout_ms: int = 0,
+    ) -> dict[str, Any]:
+        return await self.call(
+            "SuspendRun",
+            {
+                "runId": run_id,
+                "workerId": worker_id,
+                "seq": seq,
+                "waitingSignal": waiting_signal,
+                "timeoutMs": timeout_ms,
+            },
+        )
+
+    async def send_signal(
+        self,
+        *,
+        target_run_id: str,
+        signal_name: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self.call(
+            "SendSignal",
+            {
+                "targetRunId": target_run_id,
+                "signalName": signal_name,
+                "payloadJson": json.dumps(payload or {}),
+            },
+        )
+
+    async def begin_tool_execution(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        seq: int,
+        tool_name: str,
+        purity: str,
+        request_data: dict[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        purity_enum = f"TOOL_PURITY_{purity.upper()}"
+        return await self.call(
+            "BeginToolExecution",
+            {
+                "runId": run_id,
+                "workerId": worker_id,
+                "seq": seq,
+                "toolName": tool_name,
+                "purity": purity_enum,
+                "requestJson": json.dumps(request_data),
+                "idempotencyKey": idempotency_key,
+            },
+        )
+
+    async def commit_tool_execution(
+        self,
+        *,
+        run_id: str,
+        worker_id: str,
+        seq: int,
+        tool_name: str,
+        idempotency_key: str,
+        success: bool,
+        response_data: Any = None,
+        error_message: str = "",
+        compensated: bool = False,
+        latency_ms: int = 0,
+    ) -> dict[str, Any]:
+        return await self.call(
+            "CommitToolExecution",
+            {
+                "runId": run_id,
+                "workerId": worker_id,
+                "seq": seq,
+                "toolName": tool_name,
+                "idempotencyKey": idempotency_key,
+                "success": success,
+                "responseJson": json.dumps(response_data if response_data is not None else {}),
+                "errorMessage": error_message,
+                "compensated": compensated,
+                "latencyMs": latency_ms,
+            },
+        )
+
     async def aclose(self) -> None:
         await self._client.aclose()
 

@@ -235,6 +235,44 @@ message ExecuteToolResponse {
   bool deduplicated = 3;
 }
 
+message BeginToolExecutionRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  int32 seq = 3;
+  string tool_name = 4;
+  ToolPurity purity = 5;
+  string request_json = 6;
+  string idempotency_key = 7;
+}
+
+message BeginToolExecutionResponse {
+  string idempotency_key = 1;
+  string outbox_status = 2;
+  bool already_committed = 3;
+  string response_json = 4;
+  int32 attempt_count = 5;
+  RunEvent event = 6;
+}
+
+message CommitToolExecutionRequest {
+  string run_id = 1;
+  string worker_id = 2;
+  int32 seq = 3;
+  string tool_name = 4;
+  string idempotency_key = 5;
+  bool success = 6;
+  string response_json = 7;
+  string error_message = 8;
+  bool compensated = 9;
+  int32 latency_ms = 10;
+}
+
+message CommitToolExecutionResponse {
+  string outbox_status = 1;
+  RunEvent event = 2;
+  bool deduplicated = 3;
+}
+
 message SuspendRunRequest {
   string run_id = 1;
   string worker_id = 2;
@@ -296,6 +334,8 @@ service DuragentService {
   rpc AppendEvent(AppendEventRequest) returns (AppendEventResponse);
   rpc InvokeLLM(InvokeLLMRequest) returns (InvokeLLMResponse);
   rpc ExecuteTool(ExecuteToolRequest) returns (ExecuteToolResponse);
+  rpc BeginToolExecution(BeginToolExecutionRequest) returns (BeginToolExecutionResponse);
+  rpc CommitToolExecution(CommitToolExecutionRequest) returns (CommitToolExecutionResponse);
   rpc SuspendRun(SuspendRunRequest) returns (SuspendRunResponse);
   rpc CompleteRun(CompleteRunRequest) returns (CompleteRunResponse);
   rpc FailRun(FailRunRequest) returns (FailRunResponse);

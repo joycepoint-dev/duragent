@@ -170,3 +170,33 @@ func runEventToProto(e *store.RunEvent) *duragentv1.RunEvent {
 	}
 	return pb
 }
+
+func runSignalToProto(sig *store.RunSignal) *duragentv1.RunSignal {
+	if sig == nil {
+		return nil
+	}
+	pb := &duragentv1.RunSignal{
+		SignalId:    sig.SignalID,
+		TargetRunId: sig.TargetRunID,
+		SignalName:  sig.SignalName,
+		PayloadJson: string(sig.Payload),
+		CreatedAt:   timestamppb.New(sig.CreatedAt),
+	}
+	if sig.ConsumedAt != nil {
+		pb.ConsumedAt = timestamppb.New(*sig.ConsumedAt)
+	}
+	return pb
+}
+
+func toolPurityFromProto(p duragentv1.ToolPurity) string {
+	switch p {
+	case duragentv1.ToolPurity_TOOL_PURITY_READ_ONLY:
+		return store.PurityReadOnly
+	case duragentv1.ToolPurity_TOOL_PURITY_IDEMPOTENT:
+		return store.PurityIdempotent
+	case duragentv1.ToolPurity_TOOL_PURITY_SIDE_EFFECT:
+		return store.PuritySideEffect
+	default:
+		return store.PurityReadOnly
+	}
+}

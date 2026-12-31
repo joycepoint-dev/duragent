@@ -98,6 +98,19 @@ class Runtime:
     async def get_run(self, run_id: str, *, include_events: bool = True) -> dict[str, Any]:
         return await self.client.get_run(run_id, include_events=include_events)
 
+    async def send_signal(
+        self,
+        run_id: str,
+        signal_name: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Deliver a signal to a target run's durable mailbox."""
+        return await self.client.send_signal(
+            target_run_id=run_id,
+            signal_name=signal_name,
+            payload=payload,
+        )
+
     async def run_once(
         self,
         *,

@@ -6,11 +6,12 @@ from duragent.exceptions import (
     BudgetExceededError,
     DuragentError,
     NonDeterminismError,
+    SignalTimeoutError,
     SuspendSignal,
 )
 from duragent.runtime import Runtime
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AgentContext",
@@ -19,6 +20,7 @@ __all__ = [
     "KernelClient",
     "NonDeterminismError",
     "Runtime",
+    "SignalTimeoutError",
     "SuspendSignal",
     "__version__",
 ]

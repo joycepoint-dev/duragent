@@ -2119,6 +2119,358 @@ func (x *ExecuteToolResponse) GetDeduplicated() bool {
 	return false
 }
 
+type BeginToolExecutionRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	RunId          string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	WorkerId       string                 `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	Seq            int32                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
+	ToolName       string                 `protobuf:"bytes,4,opt,name=tool_name,json=toolName,proto3" json:"tool_name,omitempty"`
+	Purity         ToolPurity             `protobuf:"varint,5,opt,name=purity,proto3,enum=duragent.v1.ToolPurity" json:"purity,omitempty"`
+	RequestJson    string                 `protobuf:"bytes,6,opt,name=request_json,json=requestJson,proto3" json:"request_json,omitempty"`
+	IdempotencyKey string                 `protobuf:"bytes,7,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *BeginToolExecutionRequest) Reset() {
+	*x = BeginToolExecutionRequest{}
+	mi := &file_duragent_v1_runtime_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginToolExecutionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginToolExecutionRequest) ProtoMessage() {}
+
+func (x *BeginToolExecutionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_duragent_v1_runtime_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginToolExecutionRequest.ProtoReflect.Descriptor instead.
+func (*BeginToolExecutionRequest) Descriptor() ([]byte, []int) {
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *BeginToolExecutionRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *BeginToolExecutionRequest) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *BeginToolExecutionRequest) GetSeq() int32 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *BeginToolExecutionRequest) GetToolName() string {
+	if x != nil {
+		return x.ToolName
+	}
+	return ""
+}
+
+func (x *BeginToolExecutionRequest) GetPurity() ToolPurity {
+	if x != nil {
+		return x.Purity
+	}
+	return ToolPurity_TOOL_PURITY_UNSPECIFIED
+}
+
+func (x *BeginToolExecutionRequest) GetRequestJson() string {
+	if x != nil {
+		return x.RequestJson
+	}
+	return ""
+}
+
+func (x *BeginToolExecutionRequest) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
+type BeginToolExecutionResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	IdempotencyKey   string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	OutboxStatus     string                 `protobuf:"bytes,2,opt,name=outbox_status,json=outboxStatus,proto3" json:"outbox_status,omitempty"`
+	AlreadyCommitted bool                   `protobuf:"varint,3,opt,name=already_committed,json=alreadyCommitted,proto3" json:"already_committed,omitempty"`
+	ResponseJson     string                 `protobuf:"bytes,4,opt,name=response_json,json=responseJson,proto3" json:"response_json,omitempty"`
+	AttemptCount     int32                  `protobuf:"varint,5,opt,name=attempt_count,json=attemptCount,proto3" json:"attempt_count,omitempty"`
+	Event            *RunEvent              `protobuf:"bytes,6,opt,name=event,proto3" json:"event,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *BeginToolExecutionResponse) Reset() {
+	*x = BeginToolExecutionResponse{}
+	mi := &file_duragent_v1_runtime_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginToolExecutionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginToolExecutionResponse) ProtoMessage() {}
+
+func (x *BeginToolExecutionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_duragent_v1_runtime_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginToolExecutionResponse.ProtoReflect.Descriptor instead.
+func (*BeginToolExecutionResponse) Descriptor() ([]byte, []int) {
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *BeginToolExecutionResponse) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
+func (x *BeginToolExecutionResponse) GetOutboxStatus() string {
+	if x != nil {
+		return x.OutboxStatus
+	}
+	return ""
+}
+
+func (x *BeginToolExecutionResponse) GetAlreadyCommitted() bool {
+	if x != nil {
+		return x.AlreadyCommitted
+	}
+	return false
+}
+
+func (x *BeginToolExecutionResponse) GetResponseJson() string {
+	if x != nil {
+		return x.ResponseJson
+	}
+	return ""
+}
+
+func (x *BeginToolExecutionResponse) GetAttemptCount() int32 {
+	if x != nil {
+		return x.AttemptCount
+	}
+	return 0
+}
+
+func (x *BeginToolExecutionResponse) GetEvent() *RunEvent {
+	if x != nil {
+		return x.Event
+	}
+	return nil
+}
+
+type CommitToolExecutionRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	RunId          string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	WorkerId       string                 `protobuf:"bytes,2,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	Seq            int32                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
+	ToolName       string                 `protobuf:"bytes,4,opt,name=tool_name,json=toolName,proto3" json:"tool_name,omitempty"`
+	IdempotencyKey string                 `protobuf:"bytes,5,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	Success        bool                   `protobuf:"varint,6,opt,name=success,proto3" json:"success,omitempty"`
+	ResponseJson   string                 `protobuf:"bytes,7,opt,name=response_json,json=responseJson,proto3" json:"response_json,omitempty"`
+	ErrorMessage   string                 `protobuf:"bytes,8,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	Compensated    bool                   `protobuf:"varint,9,opt,name=compensated,proto3" json:"compensated,omitempty"`
+	LatencyMs      int32                  `protobuf:"varint,10,opt,name=latency_ms,json=latencyMs,proto3" json:"latency_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *CommitToolExecutionRequest) Reset() {
+	*x = CommitToolExecutionRequest{}
+	mi := &file_duragent_v1_runtime_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommitToolExecutionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommitToolExecutionRequest) ProtoMessage() {}
+
+func (x *CommitToolExecutionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_duragent_v1_runtime_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommitToolExecutionRequest.ProtoReflect.Descriptor instead.
+func (*CommitToolExecutionRequest) Descriptor() ([]byte, []int) {
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *CommitToolExecutionRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *CommitToolExecutionRequest) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *CommitToolExecutionRequest) GetSeq() int32 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *CommitToolExecutionRequest) GetToolName() string {
+	if x != nil {
+		return x.ToolName
+	}
+	return ""
+}
+
+func (x *CommitToolExecutionRequest) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
+func (x *CommitToolExecutionRequest) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *CommitToolExecutionRequest) GetResponseJson() string {
+	if x != nil {
+		return x.ResponseJson
+	}
+	return ""
+}
+
+func (x *CommitToolExecutionRequest) GetErrorMessage() string {
+	if x != nil {
+		return x.ErrorMessage
+	}
+	return ""
+}
+
+func (x *CommitToolExecutionRequest) GetCompensated() bool {
+	if x != nil {
+		return x.Compensated
+	}
+	return false
+}
+
+func (x *CommitToolExecutionRequest) GetLatencyMs() int32 {
+	if x != nil {
+		return x.LatencyMs
+	}
+	return 0
+}
+
+type CommitToolExecutionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	OutboxStatus  string                 `protobuf:"bytes,1,opt,name=outbox_status,json=outboxStatus,proto3" json:"outbox_status,omitempty"`
+	Event         *RunEvent              `protobuf:"bytes,2,opt,name=event,proto3" json:"event,omitempty"`
+	Deduplicated  bool                   `protobuf:"varint,3,opt,name=deduplicated,proto3" json:"deduplicated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CommitToolExecutionResponse) Reset() {
+	*x = CommitToolExecutionResponse{}
+	mi := &file_duragent_v1_runtime_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommitToolExecutionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommitToolExecutionResponse) ProtoMessage() {}
+
+func (x *CommitToolExecutionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_duragent_v1_runtime_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommitToolExecutionResponse.ProtoReflect.Descriptor instead.
+func (*CommitToolExecutionResponse) Descriptor() ([]byte, []int) {
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *CommitToolExecutionResponse) GetOutboxStatus() string {
+	if x != nil {
+		return x.OutboxStatus
+	}
+	return ""
+}
+
+func (x *CommitToolExecutionResponse) GetEvent() *RunEvent {
+	if x != nil {
+		return x.Event
+	}
+	return nil
+}
+
+func (x *CommitToolExecutionResponse) GetDeduplicated() bool {
+	if x != nil {
+		return x.Deduplicated
+	}
+	return false
+}
+
 type SuspendRunRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
@@ -2132,7 +2484,7 @@ type SuspendRunRequest struct {
 
 func (x *SuspendRunRequest) Reset() {
 	*x = SuspendRunRequest{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[27]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2144,7 +2496,7 @@ func (x *SuspendRunRequest) String() string {
 func (*SuspendRunRequest) ProtoMessage() {}
 
 func (x *SuspendRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[27]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2157,7 +2509,7 @@ func (x *SuspendRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SuspendRunRequest.ProtoReflect.Descriptor instead.
 func (*SuspendRunRequest) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{27}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SuspendRunRequest) GetRunId() string {
@@ -2206,7 +2558,7 @@ type SuspendRunResponse struct {
 
 func (x *SuspendRunResponse) Reset() {
 	*x = SuspendRunResponse{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[28]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2218,7 +2570,7 @@ func (x *SuspendRunResponse) String() string {
 func (*SuspendRunResponse) ProtoMessage() {}
 
 func (x *SuspendRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[28]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2231,7 +2583,7 @@ func (x *SuspendRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SuspendRunResponse.ProtoReflect.Descriptor instead.
 func (*SuspendRunResponse) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{28}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *SuspendRunResponse) GetRun() *AgentRun {
@@ -2266,7 +2618,7 @@ type CompleteRunRequest struct {
 
 func (x *CompleteRunRequest) Reset() {
 	*x = CompleteRunRequest{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[29]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2278,7 +2630,7 @@ func (x *CompleteRunRequest) String() string {
 func (*CompleteRunRequest) ProtoMessage() {}
 
 func (x *CompleteRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[29]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2291,7 +2643,7 @@ func (x *CompleteRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteRunRequest.ProtoReflect.Descriptor instead.
 func (*CompleteRunRequest) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{29}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *CompleteRunRequest) GetRunId() string {
@@ -2324,7 +2676,7 @@ type CompleteRunResponse struct {
 
 func (x *CompleteRunResponse) Reset() {
 	*x = CompleteRunResponse{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[30]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2336,7 +2688,7 @@ func (x *CompleteRunResponse) String() string {
 func (*CompleteRunResponse) ProtoMessage() {}
 
 func (x *CompleteRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[30]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2349,7 +2701,7 @@ func (x *CompleteRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteRunResponse.ProtoReflect.Descriptor instead.
 func (*CompleteRunResponse) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{30}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *CompleteRunResponse) GetRun() *AgentRun {
@@ -2370,7 +2722,7 @@ type FailRunRequest struct {
 
 func (x *FailRunRequest) Reset() {
 	*x = FailRunRequest{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[31]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2382,7 +2734,7 @@ func (x *FailRunRequest) String() string {
 func (*FailRunRequest) ProtoMessage() {}
 
 func (x *FailRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[31]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2395,7 +2747,7 @@ func (x *FailRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailRunRequest.ProtoReflect.Descriptor instead.
 func (*FailRunRequest) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{31}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *FailRunRequest) GetRunId() string {
@@ -2428,7 +2780,7 @@ type FailRunResponse struct {
 
 func (x *FailRunResponse) Reset() {
 	*x = FailRunResponse{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[32]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2440,7 +2792,7 @@ func (x *FailRunResponse) String() string {
 func (*FailRunResponse) ProtoMessage() {}
 
 func (x *FailRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[32]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2453,7 +2805,7 @@ func (x *FailRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailRunResponse.ProtoReflect.Descriptor instead.
 func (*FailRunResponse) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{32}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *FailRunResponse) GetRun() *AgentRun {
@@ -2477,7 +2829,7 @@ type SpawnChildRequest struct {
 
 func (x *SpawnChildRequest) Reset() {
 	*x = SpawnChildRequest{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[33]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2489,7 +2841,7 @@ func (x *SpawnChildRequest) String() string {
 func (*SpawnChildRequest) ProtoMessage() {}
 
 func (x *SpawnChildRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[33]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2502,7 +2854,7 @@ func (x *SpawnChildRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpawnChildRequest.ProtoReflect.Descriptor instead.
 func (*SpawnChildRequest) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{33}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SpawnChildRequest) GetParentRunId() string {
@@ -2557,7 +2909,7 @@ type SpawnChildResponse struct {
 
 func (x *SpawnChildResponse) Reset() {
 	*x = SpawnChildResponse{}
-	mi := &file_duragent_v1_runtime_proto_msgTypes[34]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2569,7 +2921,7 @@ func (x *SpawnChildResponse) String() string {
 func (*SpawnChildResponse) ProtoMessage() {}
 
 func (x *SpawnChildResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_duragent_v1_runtime_proto_msgTypes[34]
+	mi := &file_duragent_v1_runtime_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2582,7 +2934,7 @@ func (x *SpawnChildResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpawnChildResponse.ProtoReflect.Descriptor instead.
 func (*SpawnChildResponse) Descriptor() ([]byte, []int) {
-	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{34}
+	return file_duragent_v1_runtime_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *SpawnChildResponse) GetChildRun() *AgentRun {
@@ -2775,6 +3127,38 @@ const file_duragent_v1_runtime_proto_rawDesc = "" +
 	"\x13ExecuteToolResponse\x12+\n" +
 	"\x05event\x18\x01 \x01(\v2\x15.duragent.v1.RunEventR\x05event\x12#\n" +
 	"\rresponse_json\x18\x02 \x01(\tR\fresponseJson\x12\"\n" +
+	"\fdeduplicated\x18\x03 \x01(\bR\fdeduplicated\"\xfb\x01\n" +
+	"\x19BeginToolExecutionRequest\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1b\n" +
+	"\tworker_id\x18\x02 \x01(\tR\bworkerId\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x05R\x03seq\x12\x1b\n" +
+	"\ttool_name\x18\x04 \x01(\tR\btoolName\x12/\n" +
+	"\x06purity\x18\x05 \x01(\x0e2\x17.duragent.v1.ToolPurityR\x06purity\x12!\n" +
+	"\frequest_json\x18\x06 \x01(\tR\vrequestJson\x12'\n" +
+	"\x0fidempotency_key\x18\a \x01(\tR\x0eidempotencyKey\"\x8e\x02\n" +
+	"\x1aBeginToolExecutionResponse\x12'\n" +
+	"\x0fidempotency_key\x18\x01 \x01(\tR\x0eidempotencyKey\x12#\n" +
+	"\routbox_status\x18\x02 \x01(\tR\foutboxStatus\x12+\n" +
+	"\x11already_committed\x18\x03 \x01(\bR\x10alreadyCommitted\x12#\n" +
+	"\rresponse_json\x18\x04 \x01(\tR\fresponseJson\x12#\n" +
+	"\rattempt_count\x18\x05 \x01(\x05R\fattemptCount\x12+\n" +
+	"\x05event\x18\x06 \x01(\v2\x15.duragent.v1.RunEventR\x05event\"\xcd\x02\n" +
+	"\x1aCommitToolExecutionRequest\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1b\n" +
+	"\tworker_id\x18\x02 \x01(\tR\bworkerId\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x05R\x03seq\x12\x1b\n" +
+	"\ttool_name\x18\x04 \x01(\tR\btoolName\x12'\n" +
+	"\x0fidempotency_key\x18\x05 \x01(\tR\x0eidempotencyKey\x12\x18\n" +
+	"\asuccess\x18\x06 \x01(\bR\asuccess\x12#\n" +
+	"\rresponse_json\x18\a \x01(\tR\fresponseJson\x12#\n" +
+	"\rerror_message\x18\b \x01(\tR\ferrorMessage\x12 \n" +
+	"\vcompensated\x18\t \x01(\bR\vcompensated\x12\x1d\n" +
+	"\n" +
+	"latency_ms\x18\n" +
+	" \x01(\x05R\tlatencyMs\"\x93\x01\n" +
+	"\x1bCommitToolExecutionResponse\x12#\n" +
+	"\routbox_status\x18\x01 \x01(\tR\foutboxStatus\x12+\n" +
+	"\x05event\x18\x02 \x01(\v2\x15.duragent.v1.RunEventR\x05event\x12\"\n" +
 	"\fdeduplicated\x18\x03 \x01(\bR\fdeduplicated\"\x9f\x01\n" +
 	"\x11SuspendRunRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1b\n" +
@@ -2838,7 +3222,7 @@ const file_duragent_v1_runtime_proto_rawDesc = "" +
 	"\x17TOOL_PURITY_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15TOOL_PURITY_READ_ONLY\x10\x01\x12\x1a\n" +
 	"\x16TOOL_PURITY_IDEMPOTENT\x10\x02\x12\x1b\n" +
-	"\x17TOOL_PURITY_SIDE_EFFECT\x10\x032\xe3\t\n" +
+	"\x17TOOL_PURITY_SIDE_EFFECT\x10\x032\xb4\v\n" +
 	"\x0fDuragentService\x12P\n" +
 	"\vHealthCheck\x12\x1f.duragent.v1.HealthCheckRequest\x1a .duragent.v1.HealthCheckResponse\x12J\n" +
 	"\tSubmitRun\x12\x1d.duragent.v1.SubmitRunRequest\x1a\x1e.duragent.v1.SubmitRunResponse\x12A\n" +
@@ -2852,7 +3236,9 @@ const file_duragent_v1_runtime_proto_rawDesc = "" +
 	"\rHeartbeatTask\x12!.duragent.v1.HeartbeatTaskRequest\x1a\".duragent.v1.HeartbeatTaskResponse\x12P\n" +
 	"\vAppendEvent\x12\x1f.duragent.v1.AppendEventRequest\x1a .duragent.v1.AppendEventResponse\x12J\n" +
 	"\tInvokeLLM\x12\x1d.duragent.v1.InvokeLLMRequest\x1a\x1e.duragent.v1.InvokeLLMResponse\x12P\n" +
-	"\vExecuteTool\x12\x1f.duragent.v1.ExecuteToolRequest\x1a .duragent.v1.ExecuteToolResponse\x12M\n" +
+	"\vExecuteTool\x12\x1f.duragent.v1.ExecuteToolRequest\x1a .duragent.v1.ExecuteToolResponse\x12e\n" +
+	"\x12BeginToolExecution\x12&.duragent.v1.BeginToolExecutionRequest\x1a'.duragent.v1.BeginToolExecutionResponse\x12h\n" +
+	"\x13CommitToolExecution\x12'.duragent.v1.CommitToolExecutionRequest\x1a(.duragent.v1.CommitToolExecutionResponse\x12M\n" +
 	"\n" +
 	"SuspendRun\x12\x1e.duragent.v1.SuspendRunRequest\x1a\x1f.duragent.v1.SuspendRunResponse\x12P\n" +
 	"\vCompleteRun\x12\x1f.duragent.v1.CompleteRunRequest\x1a .duragent.v1.CompleteRunResponse\x12D\n" +
@@ -2873,118 +3259,129 @@ func file_duragent_v1_runtime_proto_rawDescGZIP() []byte {
 }
 
 var file_duragent_v1_runtime_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_duragent_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_duragent_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_duragent_v1_runtime_proto_goTypes = []any{
-	(RunStatus)(0),                // 0: duragent.v1.RunStatus
-	(EventType)(0),                // 1: duragent.v1.EventType
-	(ToolPurity)(0),               // 2: duragent.v1.ToolPurity
-	(*AgentRun)(nil),              // 3: duragent.v1.AgentRun
-	(*RunEvent)(nil),              // 4: duragent.v1.RunEvent
-	(*RunSignal)(nil),             // 5: duragent.v1.RunSignal
-	(*HealthCheckRequest)(nil),    // 6: duragent.v1.HealthCheckRequest
-	(*HealthCheckResponse)(nil),   // 7: duragent.v1.HealthCheckResponse
-	(*SubmitRunRequest)(nil),      // 8: duragent.v1.SubmitRunRequest
-	(*SubmitRunResponse)(nil),     // 9: duragent.v1.SubmitRunResponse
-	(*GetRunRequest)(nil),         // 10: duragent.v1.GetRunRequest
-	(*GetRunResponse)(nil),        // 11: duragent.v1.GetRunResponse
-	(*ListRunsRequest)(nil),       // 12: duragent.v1.ListRunsRequest
-	(*ListRunsResponse)(nil),      // 13: duragent.v1.ListRunsResponse
-	(*CancelRunRequest)(nil),      // 14: duragent.v1.CancelRunRequest
-	(*CancelRunResponse)(nil),     // 15: duragent.v1.CancelRunResponse
-	(*SendSignalRequest)(nil),     // 16: duragent.v1.SendSignalRequest
-	(*SendSignalResponse)(nil),    // 17: duragent.v1.SendSignalResponse
-	(*ForkRunRequest)(nil),        // 18: duragent.v1.ForkRunRequest
-	(*ForkRunResponse)(nil),       // 19: duragent.v1.ForkRunResponse
-	(*PollTaskRequest)(nil),       // 20: duragent.v1.PollTaskRequest
-	(*PollTaskResponse)(nil),      // 21: duragent.v1.PollTaskResponse
-	(*HeartbeatTaskRequest)(nil),  // 22: duragent.v1.HeartbeatTaskRequest
-	(*HeartbeatTaskResponse)(nil), // 23: duragent.v1.HeartbeatTaskResponse
-	(*AppendEventRequest)(nil),    // 24: duragent.v1.AppendEventRequest
-	(*AppendEventResponse)(nil),   // 25: duragent.v1.AppendEventResponse
-	(*InvokeLLMRequest)(nil),      // 26: duragent.v1.InvokeLLMRequest
-	(*InvokeLLMResponse)(nil),     // 27: duragent.v1.InvokeLLMResponse
-	(*ExecuteToolRequest)(nil),    // 28: duragent.v1.ExecuteToolRequest
-	(*ExecuteToolResponse)(nil),   // 29: duragent.v1.ExecuteToolResponse
-	(*SuspendRunRequest)(nil),     // 30: duragent.v1.SuspendRunRequest
-	(*SuspendRunResponse)(nil),    // 31: duragent.v1.SuspendRunResponse
-	(*CompleteRunRequest)(nil),    // 32: duragent.v1.CompleteRunRequest
-	(*CompleteRunResponse)(nil),   // 33: duragent.v1.CompleteRunResponse
-	(*FailRunRequest)(nil),        // 34: duragent.v1.FailRunRequest
-	(*FailRunResponse)(nil),       // 35: duragent.v1.FailRunResponse
-	(*SpawnChildRequest)(nil),     // 36: duragent.v1.SpawnChildRequest
-	(*SpawnChildResponse)(nil),    // 37: duragent.v1.SpawnChildResponse
-	nil,                           // 38: duragent.v1.ForkRunRequest.OverrideEventPayloadsEntry
-	(*timestamppb.Timestamp)(nil), // 39: google.protobuf.Timestamp
+	(RunStatus)(0),                      // 0: duragent.v1.RunStatus
+	(EventType)(0),                      // 1: duragent.v1.EventType
+	(ToolPurity)(0),                     // 2: duragent.v1.ToolPurity
+	(*AgentRun)(nil),                    // 3: duragent.v1.AgentRun
+	(*RunEvent)(nil),                    // 4: duragent.v1.RunEvent
+	(*RunSignal)(nil),                   // 5: duragent.v1.RunSignal
+	(*HealthCheckRequest)(nil),          // 6: duragent.v1.HealthCheckRequest
+	(*HealthCheckResponse)(nil),         // 7: duragent.v1.HealthCheckResponse
+	(*SubmitRunRequest)(nil),            // 8: duragent.v1.SubmitRunRequest
+	(*SubmitRunResponse)(nil),           // 9: duragent.v1.SubmitRunResponse
+	(*GetRunRequest)(nil),               // 10: duragent.v1.GetRunRequest
+	(*GetRunResponse)(nil),              // 11: duragent.v1.GetRunResponse
+	(*ListRunsRequest)(nil),             // 12: duragent.v1.ListRunsRequest
+	(*ListRunsResponse)(nil),            // 13: duragent.v1.ListRunsResponse
+	(*CancelRunRequest)(nil),            // 14: duragent.v1.CancelRunRequest
+	(*CancelRunResponse)(nil),           // 15: duragent.v1.CancelRunResponse
+	(*SendSignalRequest)(nil),           // 16: duragent.v1.SendSignalRequest
+	(*SendSignalResponse)(nil),          // 17: duragent.v1.SendSignalResponse
+	(*ForkRunRequest)(nil),              // 18: duragent.v1.ForkRunRequest
+	(*ForkRunResponse)(nil),             // 19: duragent.v1.ForkRunResponse
+	(*PollTaskRequest)(nil),             // 20: duragent.v1.PollTaskRequest
+	(*PollTaskResponse)(nil),            // 21: duragent.v1.PollTaskResponse
+	(*HeartbeatTaskRequest)(nil),        // 22: duragent.v1.HeartbeatTaskRequest
+	(*HeartbeatTaskResponse)(nil),       // 23: duragent.v1.HeartbeatTaskResponse
+	(*AppendEventRequest)(nil),          // 24: duragent.v1.AppendEventRequest
+	(*AppendEventResponse)(nil),         // 25: duragent.v1.AppendEventResponse
+	(*InvokeLLMRequest)(nil),            // 26: duragent.v1.InvokeLLMRequest
+	(*InvokeLLMResponse)(nil),           // 27: duragent.v1.InvokeLLMResponse
+	(*ExecuteToolRequest)(nil),          // 28: duragent.v1.ExecuteToolRequest
+	(*ExecuteToolResponse)(nil),         // 29: duragent.v1.ExecuteToolResponse
+	(*BeginToolExecutionRequest)(nil),   // 30: duragent.v1.BeginToolExecutionRequest
+	(*BeginToolExecutionResponse)(nil),  // 31: duragent.v1.BeginToolExecutionResponse
+	(*CommitToolExecutionRequest)(nil),  // 32: duragent.v1.CommitToolExecutionRequest
+	(*CommitToolExecutionResponse)(nil), // 33: duragent.v1.CommitToolExecutionResponse
+	(*SuspendRunRequest)(nil),           // 34: duragent.v1.SuspendRunRequest
+	(*SuspendRunResponse)(nil),          // 35: duragent.v1.SuspendRunResponse
+	(*CompleteRunRequest)(nil),          // 36: duragent.v1.CompleteRunRequest
+	(*CompleteRunResponse)(nil),         // 37: duragent.v1.CompleteRunResponse
+	(*FailRunRequest)(nil),              // 38: duragent.v1.FailRunRequest
+	(*FailRunResponse)(nil),             // 39: duragent.v1.FailRunResponse
+	(*SpawnChildRequest)(nil),           // 40: duragent.v1.SpawnChildRequest
+	(*SpawnChildResponse)(nil),          // 41: duragent.v1.SpawnChildResponse
+	nil,                                 // 42: duragent.v1.ForkRunRequest.OverrideEventPayloadsEntry
+	(*timestamppb.Timestamp)(nil),       // 43: google.protobuf.Timestamp
 }
 var file_duragent_v1_runtime_proto_depIdxs = []int32{
 	0,  // 0: duragent.v1.AgentRun.status:type_name -> duragent.v1.RunStatus
-	39, // 1: duragent.v1.AgentRun.wake_at:type_name -> google.protobuf.Timestamp
-	39, // 2: duragent.v1.AgentRun.lease_expires_at:type_name -> google.protobuf.Timestamp
-	39, // 3: duragent.v1.AgentRun.created_at:type_name -> google.protobuf.Timestamp
-	39, // 4: duragent.v1.AgentRun.updated_at:type_name -> google.protobuf.Timestamp
+	43, // 1: duragent.v1.AgentRun.wake_at:type_name -> google.protobuf.Timestamp
+	43, // 2: duragent.v1.AgentRun.lease_expires_at:type_name -> google.protobuf.Timestamp
+	43, // 3: duragent.v1.AgentRun.created_at:type_name -> google.protobuf.Timestamp
+	43, // 4: duragent.v1.AgentRun.updated_at:type_name -> google.protobuf.Timestamp
 	1,  // 5: duragent.v1.RunEvent.event_type:type_name -> duragent.v1.EventType
-	39, // 6: duragent.v1.RunEvent.created_at:type_name -> google.protobuf.Timestamp
-	39, // 7: duragent.v1.RunSignal.consumed_at:type_name -> google.protobuf.Timestamp
-	39, // 8: duragent.v1.RunSignal.created_at:type_name -> google.protobuf.Timestamp
+	43, // 6: duragent.v1.RunEvent.created_at:type_name -> google.protobuf.Timestamp
+	43, // 7: duragent.v1.RunSignal.consumed_at:type_name -> google.protobuf.Timestamp
+	43, // 8: duragent.v1.RunSignal.created_at:type_name -> google.protobuf.Timestamp
 	3,  // 9: duragent.v1.SubmitRunResponse.run:type_name -> duragent.v1.AgentRun
 	3,  // 10: duragent.v1.GetRunResponse.run:type_name -> duragent.v1.AgentRun
 	4,  // 11: duragent.v1.GetRunResponse.events:type_name -> duragent.v1.RunEvent
 	0,  // 12: duragent.v1.ListRunsRequest.status_filter:type_name -> duragent.v1.RunStatus
 	3,  // 13: duragent.v1.ListRunsResponse.runs:type_name -> duragent.v1.AgentRun
 	5,  // 14: duragent.v1.SendSignalResponse.signal:type_name -> duragent.v1.RunSignal
-	38, // 15: duragent.v1.ForkRunRequest.override_event_payloads:type_name -> duragent.v1.ForkRunRequest.OverrideEventPayloadsEntry
+	42, // 15: duragent.v1.ForkRunRequest.override_event_payloads:type_name -> duragent.v1.ForkRunRequest.OverrideEventPayloadsEntry
 	3,  // 16: duragent.v1.ForkRunResponse.run:type_name -> duragent.v1.AgentRun
 	3,  // 17: duragent.v1.PollTaskResponse.run:type_name -> duragent.v1.AgentRun
 	4,  // 18: duragent.v1.PollTaskResponse.events:type_name -> duragent.v1.RunEvent
-	39, // 19: duragent.v1.HeartbeatTaskResponse.lease_expires_at:type_name -> google.protobuf.Timestamp
+	43, // 19: duragent.v1.HeartbeatTaskResponse.lease_expires_at:type_name -> google.protobuf.Timestamp
 	1,  // 20: duragent.v1.AppendEventRequest.event_type:type_name -> duragent.v1.EventType
 	4,  // 21: duragent.v1.AppendEventResponse.event:type_name -> duragent.v1.RunEvent
 	4,  // 22: duragent.v1.InvokeLLMResponse.event:type_name -> duragent.v1.RunEvent
 	2,  // 23: duragent.v1.ExecuteToolRequest.purity:type_name -> duragent.v1.ToolPurity
 	4,  // 24: duragent.v1.ExecuteToolResponse.event:type_name -> duragent.v1.RunEvent
-	3,  // 25: duragent.v1.SuspendRunResponse.run:type_name -> duragent.v1.AgentRun
-	5,  // 26: duragent.v1.SuspendRunResponse.signal:type_name -> duragent.v1.RunSignal
-	3,  // 27: duragent.v1.CompleteRunResponse.run:type_name -> duragent.v1.AgentRun
-	3,  // 28: duragent.v1.FailRunResponse.run:type_name -> duragent.v1.AgentRun
-	3,  // 29: duragent.v1.SpawnChildResponse.child_run:type_name -> duragent.v1.AgentRun
-	4,  // 30: duragent.v1.SpawnChildResponse.event:type_name -> duragent.v1.RunEvent
-	6,  // 31: duragent.v1.DuragentService.HealthCheck:input_type -> duragent.v1.HealthCheckRequest
-	8,  // 32: duragent.v1.DuragentService.SubmitRun:input_type -> duragent.v1.SubmitRunRequest
-	10, // 33: duragent.v1.DuragentService.GetRun:input_type -> duragent.v1.GetRunRequest
-	12, // 34: duragent.v1.DuragentService.ListRuns:input_type -> duragent.v1.ListRunsRequest
-	14, // 35: duragent.v1.DuragentService.CancelRun:input_type -> duragent.v1.CancelRunRequest
-	16, // 36: duragent.v1.DuragentService.SendSignal:input_type -> duragent.v1.SendSignalRequest
-	18, // 37: duragent.v1.DuragentService.ForkRun:input_type -> duragent.v1.ForkRunRequest
-	20, // 38: duragent.v1.DuragentService.PollTask:input_type -> duragent.v1.PollTaskRequest
-	22, // 39: duragent.v1.DuragentService.HeartbeatTask:input_type -> duragent.v1.HeartbeatTaskRequest
-	24, // 40: duragent.v1.DuragentService.AppendEvent:input_type -> duragent.v1.AppendEventRequest
-	26, // 41: duragent.v1.DuragentService.InvokeLLM:input_type -> duragent.v1.InvokeLLMRequest
-	28, // 42: duragent.v1.DuragentService.ExecuteTool:input_type -> duragent.v1.ExecuteToolRequest
-	30, // 43: duragent.v1.DuragentService.SuspendRun:input_type -> duragent.v1.SuspendRunRequest
-	32, // 44: duragent.v1.DuragentService.CompleteRun:input_type -> duragent.v1.CompleteRunRequest
-	34, // 45: duragent.v1.DuragentService.FailRun:input_type -> duragent.v1.FailRunRequest
-	36, // 46: duragent.v1.DuragentService.SpawnChild:input_type -> duragent.v1.SpawnChildRequest
-	7,  // 47: duragent.v1.DuragentService.HealthCheck:output_type -> duragent.v1.HealthCheckResponse
-	9,  // 48: duragent.v1.DuragentService.SubmitRun:output_type -> duragent.v1.SubmitRunResponse
-	11, // 49: duragent.v1.DuragentService.GetRun:output_type -> duragent.v1.GetRunResponse
-	13, // 50: duragent.v1.DuragentService.ListRuns:output_type -> duragent.v1.ListRunsResponse
-	15, // 51: duragent.v1.DuragentService.CancelRun:output_type -> duragent.v1.CancelRunResponse
-	17, // 52: duragent.v1.DuragentService.SendSignal:output_type -> duragent.v1.SendSignalResponse
-	19, // 53: duragent.v1.DuragentService.ForkRun:output_type -> duragent.v1.ForkRunResponse
-	21, // 54: duragent.v1.DuragentService.PollTask:output_type -> duragent.v1.PollTaskResponse
-	23, // 55: duragent.v1.DuragentService.HeartbeatTask:output_type -> duragent.v1.HeartbeatTaskResponse
-	25, // 56: duragent.v1.DuragentService.AppendEvent:output_type -> duragent.v1.AppendEventResponse
-	27, // 57: duragent.v1.DuragentService.InvokeLLM:output_type -> duragent.v1.InvokeLLMResponse
-	29, // 58: duragent.v1.DuragentService.ExecuteTool:output_type -> duragent.v1.ExecuteToolResponse
-	31, // 59: duragent.v1.DuragentService.SuspendRun:output_type -> duragent.v1.SuspendRunResponse
-	33, // 60: duragent.v1.DuragentService.CompleteRun:output_type -> duragent.v1.CompleteRunResponse
-	35, // 61: duragent.v1.DuragentService.FailRun:output_type -> duragent.v1.FailRunResponse
-	37, // 62: duragent.v1.DuragentService.SpawnChild:output_type -> duragent.v1.SpawnChildResponse
-	47, // [47:63] is the sub-list for method output_type
-	31, // [31:47] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	2,  // 25: duragent.v1.BeginToolExecutionRequest.purity:type_name -> duragent.v1.ToolPurity
+	4,  // 26: duragent.v1.BeginToolExecutionResponse.event:type_name -> duragent.v1.RunEvent
+	4,  // 27: duragent.v1.CommitToolExecutionResponse.event:type_name -> duragent.v1.RunEvent
+	3,  // 28: duragent.v1.SuspendRunResponse.run:type_name -> duragent.v1.AgentRun
+	5,  // 29: duragent.v1.SuspendRunResponse.signal:type_name -> duragent.v1.RunSignal
+	3,  // 30: duragent.v1.CompleteRunResponse.run:type_name -> duragent.v1.AgentRun
+	3,  // 31: duragent.v1.FailRunResponse.run:type_name -> duragent.v1.AgentRun
+	3,  // 32: duragent.v1.SpawnChildResponse.child_run:type_name -> duragent.v1.AgentRun
+	4,  // 33: duragent.v1.SpawnChildResponse.event:type_name -> duragent.v1.RunEvent
+	6,  // 34: duragent.v1.DuragentService.HealthCheck:input_type -> duragent.v1.HealthCheckRequest
+	8,  // 35: duragent.v1.DuragentService.SubmitRun:input_type -> duragent.v1.SubmitRunRequest
+	10, // 36: duragent.v1.DuragentService.GetRun:input_type -> duragent.v1.GetRunRequest
+	12, // 37: duragent.v1.DuragentService.ListRuns:input_type -> duragent.v1.ListRunsRequest
+	14, // 38: duragent.v1.DuragentService.CancelRun:input_type -> duragent.v1.CancelRunRequest
+	16, // 39: duragent.v1.DuragentService.SendSignal:input_type -> duragent.v1.SendSignalRequest
+	18, // 40: duragent.v1.DuragentService.ForkRun:input_type -> duragent.v1.ForkRunRequest
+	20, // 41: duragent.v1.DuragentService.PollTask:input_type -> duragent.v1.PollTaskRequest
+	22, // 42: duragent.v1.DuragentService.HeartbeatTask:input_type -> duragent.v1.HeartbeatTaskRequest
+	24, // 43: duragent.v1.DuragentService.AppendEvent:input_type -> duragent.v1.AppendEventRequest
+	26, // 44: duragent.v1.DuragentService.InvokeLLM:input_type -> duragent.v1.InvokeLLMRequest
+	28, // 45: duragent.v1.DuragentService.ExecuteTool:input_type -> duragent.v1.ExecuteToolRequest
+	30, // 46: duragent.v1.DuragentService.BeginToolExecution:input_type -> duragent.v1.BeginToolExecutionRequest
+	32, // 47: duragent.v1.DuragentService.CommitToolExecution:input_type -> duragent.v1.CommitToolExecutionRequest
+	34, // 48: duragent.v1.DuragentService.SuspendRun:input_type -> duragent.v1.SuspendRunRequest
+	36, // 49: duragent.v1.DuragentService.CompleteRun:input_type -> duragent.v1.CompleteRunRequest
+	38, // 50: duragent.v1.DuragentService.FailRun:input_type -> duragent.v1.FailRunRequest
+	40, // 51: duragent.v1.DuragentService.SpawnChild:input_type -> duragent.v1.SpawnChildRequest
+	7,  // 52: duragent.v1.DuragentService.HealthCheck:output_type -> duragent.v1.HealthCheckResponse
+	9,  // 53: duragent.v1.DuragentService.SubmitRun:output_type -> duragent.v1.SubmitRunResponse
+	11, // 54: duragent.v1.DuragentService.GetRun:output_type -> duragent.v1.GetRunResponse
+	13, // 55: duragent.v1.DuragentService.ListRuns:output_type -> duragent.v1.ListRunsResponse
+	15, // 56: duragent.v1.DuragentService.CancelRun:output_type -> duragent.v1.CancelRunResponse
+	17, // 57: duragent.v1.DuragentService.SendSignal:output_type -> duragent.v1.SendSignalResponse
+	19, // 58: duragent.v1.DuragentService.ForkRun:output_type -> duragent.v1.ForkRunResponse
+	21, // 59: duragent.v1.DuragentService.PollTask:output_type -> duragent.v1.PollTaskResponse
+	23, // 60: duragent.v1.DuragentService.HeartbeatTask:output_type -> duragent.v1.HeartbeatTaskResponse
+	25, // 61: duragent.v1.DuragentService.AppendEvent:output_type -> duragent.v1.AppendEventResponse
+	27, // 62: duragent.v1.DuragentService.InvokeLLM:output_type -> duragent.v1.InvokeLLMResponse
+	29, // 63: duragent.v1.DuragentService.ExecuteTool:output_type -> duragent.v1.ExecuteToolResponse
+	31, // 64: duragent.v1.DuragentService.BeginToolExecution:output_type -> duragent.v1.BeginToolExecutionResponse
+	33, // 65: duragent.v1.DuragentService.CommitToolExecution:output_type -> duragent.v1.CommitToolExecutionResponse
+	35, // 66: duragent.v1.DuragentService.SuspendRun:output_type -> duragent.v1.SuspendRunResponse
+	37, // 67: duragent.v1.DuragentService.CompleteRun:output_type -> duragent.v1.CompleteRunResponse
+	39, // 68: duragent.v1.DuragentService.FailRun:output_type -> duragent.v1.FailRunResponse
+	41, // 69: duragent.v1.DuragentService.SpawnChild:output_type -> duragent.v1.SpawnChildResponse
+	52, // [52:70] is the sub-list for method output_type
+	34, // [34:52] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_duragent_v1_runtime_proto_init() }
@@ -2998,7 +3395,7 @@ func file_duragent_v1_runtime_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_duragent_v1_runtime_proto_rawDesc), len(file_duragent_v1_runtime_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   36,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

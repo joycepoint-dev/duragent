@@ -1,17 +1,25 @@
-"""AgentContext & Deterministic Replay Engine."""
+"""AgentContext & Deterministic Replay Engine (with sleep, signals, and 2PC tool outbox)."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
+import re
 import time
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any, TypeVar, overload
 
 from pydantic import BaseModel
 
-from duragent.exceptions import DuragentError, NonDeterminismError
+from duragent.exceptions import (
+    DuragentError,
+    NonDeterminismError,
+    SignalTimeoutError,
+    SuspendSignal,
+)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -22,6 +30,31 @@ TERMINAL_EVENTS = frozenset(
         "EVENT_TYPE_RUN_CANCELED",
     }
 )
+
+_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)\s*$", re.IGNORECASE)
+
+
+def parse_duration_ms(duration: str | float | timedelta) -> int:
+    """Parse human-friendly duration ('500ms', '2s', '72h', timedelta, or seconds) to ms."""
+    if isinstance(duration, timedelta):
+        return max(1, int(duration.total_seconds() * 1000))
+    if isinstance(duration, (int, float)):
+        return max(1, int(duration * 1000))
+    if isinstance(duration, str):
+        m = _DURATION_RE.match(duration)
+        if not m:
+            raise ValueError(f"Invalid duration string: {duration!r}")
+        value = float(m.group(1))
+        unit = m.group(2).lower()
+        multipliers = {
+            "ms": 1.0,
+            "s": 1000.0,
+            "m": 60_000.0,
+            "h": 3_600_000.0,
+            "d": 86_400_000.0,
+        }
+        return max(1, int(value * multipliers[unit]))
+    raise TypeError(f"Unsupported duration type: {type(duration).__name__}")
 
 
 def make_idempotency_key(run_id: str, seq: int, kind: str, step_name: str) -> str:
@@ -67,6 +100,7 @@ class AgentContext:
         self.history: list[dict[str, Any]] = list(history or [])
         self.replay_cursor: int = 0
         self._replayed_steps: int = 0
+        self.current_idempotency_key: str | None = None
 
         self._history_by_seq: dict[int, dict[str, Any]] = {}
         for ev in self.history:
@@ -93,14 +127,42 @@ class AgentContext:
             return {}
         return json.loads(raw)
 
+    @staticmethod
+    async def _invoke_tool_callable(
+        fn: Callable[..., Any],
+        args: dict[str, Any],
+        idempotency_key: str,
+    ) -> Any:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        has_idem_param = any(p.name == "idempotency_key" for p in params)
+        if has_idem_param or accepts_kw:
+            res = fn(args, idempotency_key=idempotency_key)
+        elif len(params) >= 2:
+            res = fn(args, idempotency_key)
+        else:
+            res = fn(args)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
     async def tool(
         self,
         name: str,
         args: dict[str, Any] | None = None,
         *,
         purity: str = "READ_ONLY",
+        max_retries: int = 3,
+        retry_base_delay: float = 0.1,
+        compensate: Callable[..., Any] | None = None,
     ) -> Any:
-        """Execute a registered tool or replay its committed output from WAL."""
+        """Execute a registered tool or replay its committed output from WAL.
+
+        For SIDE_EFFECT / IDEMPOTENT tools, executes the 2PC tool_outbox protocol
+        (INTENT -> EXECUTING -> COMMITTED) with deterministic idempotency_key,
+        exponential backoff retries, and optional compensation on terminal failure.
+        """
         seq = self._next_seq()
         tool_args = args or {}
 
@@ -121,36 +183,179 @@ class AgentContext:
         if fn is None:
             raise DuragentError(f"Tool {name!r} is not registered on this Runtime")
 
-        start = time.perf_counter()
-        result = fn(tool_args)
-        if inspect.isawaitable(result):
-            result = await result
-        latency_ms = max(1, int((time.perf_counter() - start) * 1000))
-
         idem_key = make_idempotency_key(self.run_id, seq, "tool", name)
-        event_payload = {
-            "tool": name,
-            "purity": purity,
-            "input": tool_args,
-            "output": result,
-        }
+        use_outbox = (
+            purity.upper() in ("SIDE_EFFECT", "IDEMPOTENT")
+            and self._client is not None
+            and hasattr(self._client, "begin_tool_execution")
+        )
 
-        if self._client is not None:
-            resp = await self._client.append_event(
+        if use_outbox:
+            begin = await self._client.begin_tool_execution(
                 run_id=self.run_id,
                 worker_id=self.worker_id,
                 seq=seq,
-                event_type="EVENT_TYPE_TOOL_COMPLETED",
-                step_name=name,
+                tool_name=name,
+                purity=purity,
+                request_data=tool_args,
                 idempotency_key=idem_key,
-                payload=event_payload,
-                latency_ms=latency_ms,
             )
-            if resp.get("deduplicated") and resp.get("event"):
-                dedup_payload = self._parse_event_payload(resp["event"])
-                return dedup_payload.get("output")
+            idem_key = begin.get("idempotencyKey", idem_key)
+            if begin.get("alreadyCommitted"):
+                raw_resp = begin.get("responseJson", "{}")
+                return json.loads(raw_resp) if isinstance(raw_resp, str) and raw_resp else raw_resp
 
-        return result
+        self.current_idempotency_key = idem_key
+        start = time.perf_counter()
+        last_exc: Exception | None = None
+        result: Any = None
+        attempts = max(1, max_retries if use_outbox else 1)
+
+        try:
+            for attempt in range(attempts):
+                try:
+                    result = await self._invoke_tool_callable(fn, tool_args, idem_key)
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(retry_base_delay * (2**attempt))
+
+            latency_ms = max(1, int((time.perf_counter() - start) * 1000))
+
+            if last_exc is not None:
+                compensated = False
+                if compensate is not None:
+                    comp_res = await self._invoke_tool_callable(compensate, tool_args, idem_key)
+                    _ = comp_res
+                    compensated = True
+                if use_outbox:
+                    await self._client.commit_tool_execution(
+                        run_id=self.run_id,
+                        worker_id=self.worker_id,
+                        seq=seq,
+                        tool_name=name,
+                        idempotency_key=idem_key,
+                        success=False,
+                        error_message=f"{type(last_exc).__name__}: {last_exc}",
+                        compensated=compensated,
+                        latency_ms=latency_ms,
+                    )
+                raise last_exc
+
+            if use_outbox:
+                commit_resp = await self._client.commit_tool_execution(
+                    run_id=self.run_id,
+                    worker_id=self.worker_id,
+                    seq=seq,
+                    tool_name=name,
+                    idempotency_key=idem_key,
+                    success=True,
+                    response_data=result,
+                    latency_ms=latency_ms,
+                )
+                if commit_resp.get("deduplicated") and commit_resp.get("event"):
+                    dedup_payload = self._parse_event_payload(commit_resp["event"])
+                    return dedup_payload.get("output")
+                return result
+
+            event_payload = {
+                "tool": name,
+                "purity": purity,
+                "input": tool_args,
+                "output": result,
+            }
+            if self._client is not None:
+                resp = await self._client.append_event(
+                    run_id=self.run_id,
+                    worker_id=self.worker_id,
+                    seq=seq,
+                    event_type="EVENT_TYPE_TOOL_COMPLETED",
+                    step_name=name,
+                    idempotency_key=idem_key,
+                    payload=event_payload,
+                    latency_ms=latency_ms,
+                )
+                if resp.get("deduplicated") and resp.get("event"):
+                    dedup_payload = self._parse_event_payload(resp["event"])
+                    return dedup_payload.get("output")
+            return result
+        finally:
+            self.current_idempotency_key = None
+
+    async def sleep(self, duration: str | float | timedelta) -> None:
+        """Suspend the agent with zero worker memory until duration elapses."""
+        seq = self._next_seq()
+        existing = self._history_by_seq.get(seq)
+        if existing is not None:
+            ev_type = existing.get("eventType", "")
+            ev_step = existing.get("stepName", "")
+            if ev_type != "EVENT_TYPE_TIMER_FIRED" or ev_step != "sleep":
+                raise NonDeterminismError(
+                    f"Replay mismatch at seq={seq}: history has ({ev_type}, {ev_step!r}), "
+                    f"but code called ctx.sleep"
+                )
+            self._replayed_steps += 1
+            return
+
+        if self._client is None:
+            raise DuragentError("AgentContext requires a KernelClient to invoke ctx.sleep")
+
+        timeout_ms = parse_duration_ms(duration)
+        await self._client.suspend_run(
+            run_id=self.run_id,
+            worker_id=self.worker_id,
+            seq=seq,
+            waiting_signal="",
+            timeout_ms=timeout_ms,
+        )
+        raise SuspendSignal(f"sleeping for {timeout_ms}ms", timeout_ms=timeout_ms)
+
+    async def wait_signal(
+        self,
+        name: str,
+        *,
+        timeout: str | float | timedelta | None = None,
+    ) -> dict[str, Any]:
+        """Suspend until a named signal arrives (or timeout expires)."""
+        seq = self._next_seq()
+        existing = self._history_by_seq.get(seq)
+        if existing is not None:
+            ev_type = existing.get("eventType", "")
+            ev_step = existing.get("stepName", "")
+            payload = self._parse_event_payload(existing)
+            if ev_type == "EVENT_TYPE_SIGNAL_RECEIVED" and ev_step == name:
+                self._replayed_steps += 1
+                return payload.get("payload", {})
+            if ev_type == "EVENT_TYPE_TIMER_FIRED" and ev_step == name and payload.get("timed_out"):
+                self._replayed_steps += 1
+                raise SignalTimeoutError(f"Timed out waiting for signal {name!r} at seq={seq}")
+            raise NonDeterminismError(
+                f"Replay mismatch at seq={seq}: history has ({ev_type}, {ev_step!r}), "
+                f"but code called ctx.wait_signal({name!r})"
+            )
+
+        if self._client is None:
+            raise DuragentError("AgentContext requires a KernelClient to invoke ctx.wait_signal")
+
+        timeout_ms = parse_duration_ms(timeout) if timeout is not None else 0
+        resp = await self._client.suspend_run(
+            run_id=self.run_id,
+            worker_id=self.worker_id,
+            seq=seq,
+            waiting_signal=name,
+            timeout_ms=timeout_ms,
+        )
+        if resp.get("alreadySignaled") and resp.get("signal"):
+            sig_payload_raw = resp["signal"].get("payloadJson", "{}")
+            return json.loads(sig_payload_raw) if isinstance(sig_payload_raw, str) else sig_payload_raw
+
+        raise SuspendSignal(
+            f"waiting for signal {name!r}",
+            waiting_signal=name,
+            timeout_ms=timeout_ms,
+        )
 
     @overload
     async def llm(

@@ -353,3 +353,113 @@ func (h *Handler) FailRun(
 		Run: agentRunToProto(run),
 	}), nil
 }
+
+func (h *Handler) SuspendRun(
+	ctx context.Context,
+	req *connect.Request[duragentv1.SuspendRunRequest],
+) (*connect.Response[duragentv1.SuspendRunResponse], error) {
+	msg := req.Msg
+	if msg.RunId == "" || msg.Seq <= 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id and seq > 0 are required"))
+	}
+	run, alreadySignaled, sig, err := h.store.SuspendRun(
+		ctx, msg.RunId, msg.WorkerId, msg.Seq, msg.WaitingSignal, msg.TimeoutMs,
+	)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	h.logger.Info("run suspend handled",
+		"run_id", run.RunID,
+		"waiting_signal", msg.WaitingSignal,
+		"timeout_ms", msg.TimeoutMs,
+		"already_signaled", alreadySignaled,
+	)
+	return connect.NewResponse(&duragentv1.SuspendRunResponse{
+		Run:             agentRunToProto(run),
+		AlreadySignaled: alreadySignaled,
+		Signal:          runSignalToProto(sig),
+	}), nil
+}
+
+func (h *Handler) SendSignal(
+	ctx context.Context,
+	req *connect.Request[duragentv1.SendSignalRequest],
+) (*connect.Response[duragentv1.SendSignalResponse], error) {
+	msg := req.Msg
+	if msg.TargetRunId == "" || msg.SignalName == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("target_run_id and signal_name are required"))
+	}
+	sig, woken, err := h.store.SendSignal(ctx, msg.TargetRunId, msg.SignalName, json.RawMessage(msg.PayloadJson))
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	h.logger.Info("signal delivered",
+		"target_run_id", msg.TargetRunId,
+		"signal_name", msg.SignalName,
+		"run_woken", woken,
+	)
+	return connect.NewResponse(&duragentv1.SendSignalResponse{
+		Signal:   runSignalToProto(sig),
+		RunWoken: woken,
+	}), nil
+}
+
+func (h *Handler) BeginToolExecution(
+	ctx context.Context,
+	req *connect.Request[duragentv1.BeginToolExecutionRequest],
+) (*connect.Response[duragentv1.BeginToolExecutionResponse], error) {
+	msg := req.Msg
+	if msg.RunId == "" || msg.Seq <= 0 || msg.ToolName == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id, seq > 0, and tool_name are required"))
+	}
+	ob, ev, alreadyCommitted, err := h.store.BeginToolOutbox(ctx, store.BeginToolOutboxParams{
+		RunID:          msg.RunId,
+		WorkerID:       msg.WorkerId,
+		Seq:            msg.Seq,
+		ToolName:       msg.ToolName,
+		Purity:         toolPurityFromProto(msg.Purity),
+		RequestPayload: json.RawMessage(msg.RequestJson),
+		IdempotencyKey: msg.IdempotencyKey,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	return connect.NewResponse(&duragentv1.BeginToolExecutionResponse{
+		IdempotencyKey:   ob.IdempotencyKey,
+		OutboxStatus:     ob.Status,
+		AlreadyCommitted: alreadyCommitted,
+		ResponseJson:     string(ob.ResponsePayload),
+		AttemptCount:     ob.AttemptCount,
+		Event:            runEventToProto(ev),
+	}), nil
+}
+
+func (h *Handler) CommitToolExecution(
+	ctx context.Context,
+	req *connect.Request[duragentv1.CommitToolExecutionRequest],
+) (*connect.Response[duragentv1.CommitToolExecutionResponse], error) {
+	msg := req.Msg
+	if msg.RunId == "" || msg.Seq <= 0 || msg.ToolName == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("run_id, seq > 0, and tool_name are required"))
+	}
+	ob, ev, dedup, err := h.store.CommitToolOutbox(ctx, store.CommitToolOutboxParams{
+		RunID:           msg.RunId,
+		WorkerID:        msg.WorkerId,
+		Seq:             msg.Seq,
+		ToolName:        msg.ToolName,
+		IdempotencyKey:  msg.IdempotencyKey,
+		Success:         msg.Success,
+		ResponsePayload: json.RawMessage(msg.ResponseJson),
+		ErrorMessage:    msg.ErrorMessage,
+		Compensated:     msg.Compensated,
+		LatencyMS:       msg.LatencyMs,
+	})
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	return connect.NewResponse(&duragentv1.CommitToolExecutionResponse{
+		OutboxStatus: ob.Status,
+		Event:        runEventToProto(ev),
+		Deduplicated: dedup,
+	}), nil
+}

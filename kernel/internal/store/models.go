@@ -29,6 +29,20 @@ const (
 	EventRunCanceled    = "RUN_CANCELED"
 )
 
+const (
+	PurityReadOnly   = "READ_ONLY"
+	PurityIdempotent = "IDEMPOTENT"
+	PuritySideEffect = "SIDE_EFFECT"
+)
+
+const (
+	OutboxIntent      = "INTENT"
+	OutboxExecuting   = "EXECUTING"
+	OutboxCommitted   = "COMMITTED"
+	OutboxFailed      = "FAILED"
+	OutboxCompensated = "COMPENSATED"
+)
+
 var (
 	ErrNotFound         = errors.New("resource not found")
 	ErrLeaseLost        = errors.New("worker lease is no longer valid")
@@ -106,4 +120,51 @@ type AppendEventParams struct {
 	PromptTokens     int32
 	CompletionTokens int32
 	LatencyMS        int32
+}
+
+type RunSignal struct {
+	SignalID    string
+	TargetRunID string
+	SignalName  string
+	Payload     json.RawMessage
+	ConsumedAt  *time.Time
+	CreatedAt   time.Time
+}
+
+type ToolOutbox struct {
+	IdempotencyKey  string
+	RunID           string
+	Seq             int32
+	ToolName        string
+	Purity          string
+	RequestPayload  json.RawMessage
+	ResponsePayload json.RawMessage
+	Status          string
+	AttemptCount    int32
+	LastError       *string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type BeginToolOutboxParams struct {
+	RunID          string
+	WorkerID       string
+	Seq            int32
+	ToolName       string
+	Purity         string
+	RequestPayload json.RawMessage
+	IdempotencyKey string
+}
+
+type CommitToolOutboxParams struct {
+	RunID           string
+	WorkerID        string
+	Seq             int32
+	ToolName        string
+	IdempotencyKey  string
+	Success         bool
+	ResponsePayload json.RawMessage
+	ErrorMessage    string
+	Compensated     bool
+	LatencyMS       int32
 }

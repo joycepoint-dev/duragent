@@ -15,22 +15,25 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joycepoint-dev/duragent/kernel/gen/duragent/v1/duragentv1connect"
 	"github.com/joycepoint-dev/duragent/kernel/internal/llmrouter"
+	"github.com/joycepoint-dev/duragent/kernel/internal/scheduler"
 	"github.com/joycepoint-dev/duragent/kernel/internal/server"
 	"github.com/joycepoint-dev/duragent/kernel/internal/store"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )
 
-const kernelVersion = "0.2.0-replay-mvp"
+const kernelVersion = "0.3.0-durable-scheduler"
 
 func main() {
 	var (
 		listenAddr  = flag.String("listen", envOrDefault("DURAGENT_LISTEN", ":8080"), "HTTP/ConnectRPC listen address")
 		databaseURL = flag.String("database-url", envOrDefault("DATABASE_URL", "postgres://duragent:duragent@localhost:55432/duragent?sslmode=disable"), "PostgreSQL connection URL")
 		migrateOnly = flag.Bool("migrate-only", false, "Run database migrations and exit")
-		llmProvider = flag.String("llm-provider", envOrDefault("DURAGENT_LLM_PROVIDER", "mock"), "LLM provider: mock | openai")
-		llmBaseURL  = flag.String("llm-base-url", envOrDefault("DURAGENT_LLM_BASE_URL", ""), "OpenAI-compatible base URL (e.g. https://api.openai.com/v1)")
-		llmAPIKey   = flag.String("llm-api-key", envOrDefault("DURAGENT_LLM_API_KEY", ""), "API key for OpenAI-compatible provider")
+		llmProvider     = flag.String("llm-provider", envOrDefault("DURAGENT_LLM_PROVIDER", "mock"), "LLM provider: mock | openai")
+		llmBaseURL      = flag.String("llm-base-url", envOrDefault("DURAGENT_LLM_BASE_URL", ""), "OpenAI-compatible base URL (e.g. https://api.openai.com/v1)")
+		llmAPIKey       = flag.String("llm-api-key", envOrDefault("DURAGENT_LLM_API_KEY", ""), "API key for OpenAI-compatible provider")
+		reclaimInterval = flag.Duration("reclaim-interval", 500*time.Millisecond, "Interval for reclaiming expired worker leases")
+		timerInterval   = flag.Duration("timer-interval", 250*time.Millisecond, "Interval for scanning suspended run timers")
 	)
 	flag.Parse()
 
@@ -66,6 +69,13 @@ func main() {
 	}
 
 	st := store.New(pool)
+	sched := scheduler.New(st, scheduler.Config{
+		ReclaimInterval: *reclaimInterval,
+		TimerInterval:   *timerInterval,
+	}, logger)
+	waitSched := sched.Start(ctx)
+	defer waitSched()
+
 	llm := llmrouter.NewFromConfig(llmrouter.Config{
 		Provider: *llmProvider,
 		BaseURL:  *llmBaseURL,

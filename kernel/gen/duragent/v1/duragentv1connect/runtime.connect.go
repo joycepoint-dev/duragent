@@ -67,6 +67,12 @@ const (
 	// DuragentServiceExecuteToolProcedure is the fully-qualified name of the DuragentService's
 	// ExecuteTool RPC.
 	DuragentServiceExecuteToolProcedure = "/duragent.v1.DuragentService/ExecuteTool"
+	// DuragentServiceBeginToolExecutionProcedure is the fully-qualified name of the DuragentService's
+	// BeginToolExecution RPC.
+	DuragentServiceBeginToolExecutionProcedure = "/duragent.v1.DuragentService/BeginToolExecution"
+	// DuragentServiceCommitToolExecutionProcedure is the fully-qualified name of the DuragentService's
+	// CommitToolExecution RPC.
+	DuragentServiceCommitToolExecutionProcedure = "/duragent.v1.DuragentService/CommitToolExecution"
 	// DuragentServiceSuspendRunProcedure is the fully-qualified name of the DuragentService's
 	// SuspendRun RPC.
 	DuragentServiceSuspendRunProcedure = "/duragent.v1.DuragentService/SuspendRun"
@@ -94,6 +100,8 @@ type DuragentServiceClient interface {
 	AppendEvent(context.Context, *connect.Request[v1.AppendEventRequest]) (*connect.Response[v1.AppendEventResponse], error)
 	InvokeLLM(context.Context, *connect.Request[v1.InvokeLLMRequest]) (*connect.Response[v1.InvokeLLMResponse], error)
 	ExecuteTool(context.Context, *connect.Request[v1.ExecuteToolRequest]) (*connect.Response[v1.ExecuteToolResponse], error)
+	BeginToolExecution(context.Context, *connect.Request[v1.BeginToolExecutionRequest]) (*connect.Response[v1.BeginToolExecutionResponse], error)
+	CommitToolExecution(context.Context, *connect.Request[v1.CommitToolExecutionRequest]) (*connect.Response[v1.CommitToolExecutionResponse], error)
 	SuspendRun(context.Context, *connect.Request[v1.SuspendRunRequest]) (*connect.Response[v1.SuspendRunResponse], error)
 	CompleteRun(context.Context, *connect.Request[v1.CompleteRunRequest]) (*connect.Response[v1.CompleteRunResponse], error)
 	FailRun(context.Context, *connect.Request[v1.FailRunRequest]) (*connect.Response[v1.FailRunResponse], error)
@@ -183,6 +191,18 @@ func NewDuragentServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(duragentServiceMethods.ByName("ExecuteTool")),
 			connect.WithClientOptions(opts...),
 		),
+		beginToolExecution: connect.NewClient[v1.BeginToolExecutionRequest, v1.BeginToolExecutionResponse](
+			httpClient,
+			baseURL+DuragentServiceBeginToolExecutionProcedure,
+			connect.WithSchema(duragentServiceMethods.ByName("BeginToolExecution")),
+			connect.WithClientOptions(opts...),
+		),
+		commitToolExecution: connect.NewClient[v1.CommitToolExecutionRequest, v1.CommitToolExecutionResponse](
+			httpClient,
+			baseURL+DuragentServiceCommitToolExecutionProcedure,
+			connect.WithSchema(duragentServiceMethods.ByName("CommitToolExecution")),
+			connect.WithClientOptions(opts...),
+		),
 		suspendRun: connect.NewClient[v1.SuspendRunRequest, v1.SuspendRunResponse](
 			httpClient,
 			baseURL+DuragentServiceSuspendRunProcedure,
@@ -212,22 +232,24 @@ func NewDuragentServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 
 // duragentServiceClient implements DuragentServiceClient.
 type duragentServiceClient struct {
-	healthCheck   *connect.Client[v1.HealthCheckRequest, v1.HealthCheckResponse]
-	submitRun     *connect.Client[v1.SubmitRunRequest, v1.SubmitRunResponse]
-	getRun        *connect.Client[v1.GetRunRequest, v1.GetRunResponse]
-	listRuns      *connect.Client[v1.ListRunsRequest, v1.ListRunsResponse]
-	cancelRun     *connect.Client[v1.CancelRunRequest, v1.CancelRunResponse]
-	sendSignal    *connect.Client[v1.SendSignalRequest, v1.SendSignalResponse]
-	forkRun       *connect.Client[v1.ForkRunRequest, v1.ForkRunResponse]
-	pollTask      *connect.Client[v1.PollTaskRequest, v1.PollTaskResponse]
-	heartbeatTask *connect.Client[v1.HeartbeatTaskRequest, v1.HeartbeatTaskResponse]
-	appendEvent   *connect.Client[v1.AppendEventRequest, v1.AppendEventResponse]
-	invokeLLM     *connect.Client[v1.InvokeLLMRequest, v1.InvokeLLMResponse]
-	executeTool   *connect.Client[v1.ExecuteToolRequest, v1.ExecuteToolResponse]
-	suspendRun    *connect.Client[v1.SuspendRunRequest, v1.SuspendRunResponse]
-	completeRun   *connect.Client[v1.CompleteRunRequest, v1.CompleteRunResponse]
-	failRun       *connect.Client[v1.FailRunRequest, v1.FailRunResponse]
-	spawnChild    *connect.Client[v1.SpawnChildRequest, v1.SpawnChildResponse]
+	healthCheck         *connect.Client[v1.HealthCheckRequest, v1.HealthCheckResponse]
+	submitRun           *connect.Client[v1.SubmitRunRequest, v1.SubmitRunResponse]
+	getRun              *connect.Client[v1.GetRunRequest, v1.GetRunResponse]
+	listRuns            *connect.Client[v1.ListRunsRequest, v1.ListRunsResponse]
+	cancelRun           *connect.Client[v1.CancelRunRequest, v1.CancelRunResponse]
+	sendSignal          *connect.Client[v1.SendSignalRequest, v1.SendSignalResponse]
+	forkRun             *connect.Client[v1.ForkRunRequest, v1.ForkRunResponse]
+	pollTask            *connect.Client[v1.PollTaskRequest, v1.PollTaskResponse]
+	heartbeatTask       *connect.Client[v1.HeartbeatTaskRequest, v1.HeartbeatTaskResponse]
+	appendEvent         *connect.Client[v1.AppendEventRequest, v1.AppendEventResponse]
+	invokeLLM           *connect.Client[v1.InvokeLLMRequest, v1.InvokeLLMResponse]
+	executeTool         *connect.Client[v1.ExecuteToolRequest, v1.ExecuteToolResponse]
+	beginToolExecution  *connect.Client[v1.BeginToolExecutionRequest, v1.BeginToolExecutionResponse]
+	commitToolExecution *connect.Client[v1.CommitToolExecutionRequest, v1.CommitToolExecutionResponse]
+	suspendRun          *connect.Client[v1.SuspendRunRequest, v1.SuspendRunResponse]
+	completeRun         *connect.Client[v1.CompleteRunRequest, v1.CompleteRunResponse]
+	failRun             *connect.Client[v1.FailRunRequest, v1.FailRunResponse]
+	spawnChild          *connect.Client[v1.SpawnChildRequest, v1.SpawnChildResponse]
 }
 
 // HealthCheck calls duragent.v1.DuragentService.HealthCheck.
@@ -290,6 +312,16 @@ func (c *duragentServiceClient) ExecuteTool(ctx context.Context, req *connect.Re
 	return c.executeTool.CallUnary(ctx, req)
 }
 
+// BeginToolExecution calls duragent.v1.DuragentService.BeginToolExecution.
+func (c *duragentServiceClient) BeginToolExecution(ctx context.Context, req *connect.Request[v1.BeginToolExecutionRequest]) (*connect.Response[v1.BeginToolExecutionResponse], error) {
+	return c.beginToolExecution.CallUnary(ctx, req)
+}
+
+// CommitToolExecution calls duragent.v1.DuragentService.CommitToolExecution.
+func (c *duragentServiceClient) CommitToolExecution(ctx context.Context, req *connect.Request[v1.CommitToolExecutionRequest]) (*connect.Response[v1.CommitToolExecutionResponse], error) {
+	return c.commitToolExecution.CallUnary(ctx, req)
+}
+
 // SuspendRun calls duragent.v1.DuragentService.SuspendRun.
 func (c *duragentServiceClient) SuspendRun(ctx context.Context, req *connect.Request[v1.SuspendRunRequest]) (*connect.Response[v1.SuspendRunResponse], error) {
 	return c.suspendRun.CallUnary(ctx, req)
@@ -324,6 +356,8 @@ type DuragentServiceHandler interface {
 	AppendEvent(context.Context, *connect.Request[v1.AppendEventRequest]) (*connect.Response[v1.AppendEventResponse], error)
 	InvokeLLM(context.Context, *connect.Request[v1.InvokeLLMRequest]) (*connect.Response[v1.InvokeLLMResponse], error)
 	ExecuteTool(context.Context, *connect.Request[v1.ExecuteToolRequest]) (*connect.Response[v1.ExecuteToolResponse], error)
+	BeginToolExecution(context.Context, *connect.Request[v1.BeginToolExecutionRequest]) (*connect.Response[v1.BeginToolExecutionResponse], error)
+	CommitToolExecution(context.Context, *connect.Request[v1.CommitToolExecutionRequest]) (*connect.Response[v1.CommitToolExecutionResponse], error)
 	SuspendRun(context.Context, *connect.Request[v1.SuspendRunRequest]) (*connect.Response[v1.SuspendRunResponse], error)
 	CompleteRun(context.Context, *connect.Request[v1.CompleteRunRequest]) (*connect.Response[v1.CompleteRunResponse], error)
 	FailRun(context.Context, *connect.Request[v1.FailRunRequest]) (*connect.Response[v1.FailRunResponse], error)
@@ -409,6 +443,18 @@ func NewDuragentServiceHandler(svc DuragentServiceHandler, opts ...connect.Handl
 		connect.WithSchema(duragentServiceMethods.ByName("ExecuteTool")),
 		connect.WithHandlerOptions(opts...),
 	)
+	duragentServiceBeginToolExecutionHandler := connect.NewUnaryHandler(
+		DuragentServiceBeginToolExecutionProcedure,
+		svc.BeginToolExecution,
+		connect.WithSchema(duragentServiceMethods.ByName("BeginToolExecution")),
+		connect.WithHandlerOptions(opts...),
+	)
+	duragentServiceCommitToolExecutionHandler := connect.NewUnaryHandler(
+		DuragentServiceCommitToolExecutionProcedure,
+		svc.CommitToolExecution,
+		connect.WithSchema(duragentServiceMethods.ByName("CommitToolExecution")),
+		connect.WithHandlerOptions(opts...),
+	)
 	duragentServiceSuspendRunHandler := connect.NewUnaryHandler(
 		DuragentServiceSuspendRunProcedure,
 		svc.SuspendRun,
@@ -459,6 +505,10 @@ func NewDuragentServiceHandler(svc DuragentServiceHandler, opts ...connect.Handl
 			duragentServiceInvokeLLMHandler.ServeHTTP(w, r)
 		case DuragentServiceExecuteToolProcedure:
 			duragentServiceExecuteToolHandler.ServeHTTP(w, r)
+		case DuragentServiceBeginToolExecutionProcedure:
+			duragentServiceBeginToolExecutionHandler.ServeHTTP(w, r)
+		case DuragentServiceCommitToolExecutionProcedure:
+			duragentServiceCommitToolExecutionHandler.ServeHTTP(w, r)
 		case DuragentServiceSuspendRunProcedure:
 			duragentServiceSuspendRunHandler.ServeHTTP(w, r)
 		case DuragentServiceCompleteRunProcedure:
@@ -522,6 +572,14 @@ func (UnimplementedDuragentServiceHandler) InvokeLLM(context.Context, *connect.R
 
 func (UnimplementedDuragentServiceHandler) ExecuteTool(context.Context, *connect.Request[v1.ExecuteToolRequest]) (*connect.Response[v1.ExecuteToolResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duragent.v1.DuragentService.ExecuteTool is not implemented"))
+}
+
+func (UnimplementedDuragentServiceHandler) BeginToolExecution(context.Context, *connect.Request[v1.BeginToolExecutionRequest]) (*connect.Response[v1.BeginToolExecutionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duragent.v1.DuragentService.BeginToolExecution is not implemented"))
+}
+
+func (UnimplementedDuragentServiceHandler) CommitToolExecution(context.Context, *connect.Request[v1.CommitToolExecutionRequest]) (*connect.Response[v1.CommitToolExecutionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("duragent.v1.DuragentService.CommitToolExecution is not implemented"))
 }
 
 func (UnimplementedDuragentServiceHandler) SuspendRun(context.Context, *connect.Request[v1.SuspendRunRequest]) (*connect.Response[v1.SuspendRunResponse], error) {
